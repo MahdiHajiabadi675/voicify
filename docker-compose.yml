@@ -1,0 +1,23 @@
+# ── Voicify: هر دو لایه با هم (برای توسعه محلی) ──
+# استفاده:  docker compose up --build
+
+services:
+  service:
+    build: ./service
+    ports:
+      - "8000:8000"
+    env_file:
+      - ./service/.env
+    environment:
+      DATA_DIR: /app/data
+      MUSIC_DIR: /app/assets/music
+      FONT_PATH: /app/assets/fonts/Vazirmatn-Bold.ttf
+    volumes:
+      - ./service/data:/app/data
+      - ./assets:/app/assets
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

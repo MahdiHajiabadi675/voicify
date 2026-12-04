@@ -1,0 +1,26 @@
+# ── Python ──
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+service/.env
+service/data/
+/data/
+
+# ── Node / Cloudflare ──
+node_modules/
+worker/.wrangler/
+worker/dist/
+
+# ── خروجی‌های تولیدی ──
+*.ogg
+*.mp4
+demo.*
+assets/fonts/*.ttf
+
+# ── سیستمی ──
+.DS_Store
+Thumbs.db
+
+# test outputs
+/out/

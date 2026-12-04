@@ -1,0 +1,22 @@
+{
+  "name": "voicify-worker",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Voicify - Telegram channel posts to voice (Cloudflare Worker layer)",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "typecheck": "tsc --noEmit",
+    "db:create": "wrangler d1 create voicify",
+    "db:schema:remote": "wrangler d1 execute voicify --remote --file=./schema.sql",
+    "db:schema:local": "wrangler d1 execute voicify --local --file=./schema.sql",
+    "secret:token": "wrangler secret put TELEGRAM_BOT_TOKEN",
+    "secret:webhook": "wrangler secret put TELEGRAM_WEBHOOK_SECRET",
+    "secret:internal": "wrangler secret put INTERNAL_TOKEN"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20250317.0",
+    "typescript": "^5.7.3",
+    "wrangler": "^4.1.0"
+  }
+}

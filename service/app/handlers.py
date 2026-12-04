@@ -1,0 +1,416 @@
+"""منطق اصلی: پردازش پست‌ها، دستورات ادمین و دکمه‌های شیشه‌ای."""
+
+from __future__ import annotations
+
+import shutil
+import tempfile
+import time
+from pathlib import Path
+from typing import Any
+
+from . import engines, llm, media, store, textprep
+from .config import CFG
+from .settings_ui import kb_main, kb_mode, kb_voice, parse_callback, settings_text
+from .tg import Telegram, TelegramError
+
+# کلاینت تلگرام در main تنظیم می‌شود
+TG: Telegram | None = None
+
+# کش ساده‌ی ادمین‌های کانال (۶۰ ثانیه)
+_ADMINS_CACHE: dict[int, tuple[set[int], float]] = {}
+
+HELP_TEXT = (
+    "🎙️ *Voicify* — تبدیل خودکار پست‌های کانال به صدا\n\n"
+    "کافیست ربات را به کانال اضافه کنید (با اختیار Post Messages)، "
+    "از این پس هر پستی بگذارید بلافاصله به‌صورت خودکار صوتی می‌شود.\n\n"
+    "دستورات:\n"
+    "/settings — پنل تنظیمات با دکمه‌های شیشه‌ای\n"
+    "/mode voice|video|both — نوع خروجی\n"
+    "/voice auto|fa-dilara|fa-farid|en-aria|en-guy — انتخاب صدا\n"
+    "/summarize on|off — خلاصه‌سازی متن‌های بلند\n"
+    "/music on|off — موسیقی پس‌زمینه\n"
+    "/limit 0 — سقف روزانه (0 = نامحدود)\n"
+    "/status — آمار و وضعیت\n"
+    "/on و /off — فعال/غیرفعال کردن ربات برای کانال"
+)
+
+
+def _tg() -> Telegram:
+    if TG is None:
+        raise RuntimeError("Telegram client تنظیم نشده است")
+    return TG
+
+
+def _onoff(value: str) -> int | None:
+    v = value.strip().lower()
+    if v in {"on", "1", "yes", "روشن", "فعال"}:
+        return 1
+    if v in {"off", "0", "no", "خاموش", "غیرفعال"}:
+        return 0
+    return None
+
+
+# ─────────────────────────────────────────────────────────────
+# پست کانال → صدا (ویدیو)
+# ─────────────────────────────────────────────────────────────
+
+async def handle_post(payload: dict[str, Any]) -> None:
+    chat = payload.get("chat") or {}
+    chat_id = int(chat.get("id", 0))
+    message_id = payload.get("message_id")
+    text = payload.get("text") or ""
+
+    # دستور ربات؟
+    if textprep.looks_like_command(text):
+        return await handle_command(payload)
+
+    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+    if not settings.get("enabled", 1):
+        return
+    if payload.get("edit") and not settings.get("edit_updates", 1):
+        return
+
+    prepared = textprep.prepare(text, str(settings.get("voice_id", "auto")))
+    if not prepared.text.strip():
+        return
+
+    # سقف روزانه
+    if not store.quota_ok(chat_id, int(settings.get("daily_limit", 0) or 0)):
+        print(f"[quota] سقف روزانه کانال {chat_id} رسید — رد شد")
+        return
+
+    job_id = store.start_job(chat_id, message_id, len(text), str(settings.get("mode", "voice")))
+    t0 = time.time()
+    engine_name: str | None = None
+    voice_file_id: str | None = None
+    video_file_id: str | None = None
+
+    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
+    try:
+        # ── خلاصه‌سازی اختیاری ──
+        if settings.get("summarize"):
+            summary = await llm.maybe_summarize(prepared.text, prepared.lang)
+            if summary:
+                prepared = textprep.Prepared(text=summary, lang=prepared.lang)
+
+        # ── تقسیم پست بلند ──
+        chunks = textprep.split_long(prepared.text, CFG.max_chars)
+        voice = engines.resolve_voice(str(settings.get("voice_id", "auto")), prepared.lang)
+        mode = str(settings.get("mode", "voice"))
+        link = textprep.post_link(chat, message_id)
+
+        # ── ادیت پست: حذف خروجی‌های قبلی ──
+        if payload.get("edit"):
+            for old_id in store.get_render(chat_id, message_id):
+                await _tg().delete_message(chat_id, old_id)
+
+        sent_ids: list[int] = []
+        want_video = mode in ("video", "both")
+        style = str(settings.get("video_style") or CFG.video_style or "karaoke").lower()
+        karaoke = want_video and style == "karaoke"
+
+        for i, chunk in enumerate(chunks, start=1):
+            # برای ویدیوی متحرک، زمان شروع هر کلمه را هم می‌گیریم
+            synth = (
+                await engines.synthesize_timed(chunk, voice, prepared.lang, workdir)
+                if karaoke
+                else await engines.synthesize(chunk, voice, prepared.lang, workdir)
+            )
+            engine_name = synth.engine
+
+            music = media.pick_music() if settings.get("music") else None
+            voice_path = await media.to_voice(
+                synth.path, workdir / f"voice_{i}.ogg", music=music
+            )
+
+            part = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
+
+            if mode in ("voice", "both"):
+                caption = f"🎙️ صوتی شد{part}"
+                if link:
+                    caption += f"\n{link}"
+                res = await _tg().send_voice(
+                    chat_id, voice_path, caption=caption, reply_to=message_id
+                )
+                sent_ids.append(res["message_id"])
+                voice_file_id = res.get("voice", {}).get("file_id")
+
+            if want_video:
+                if karaoke and synth.words:
+                    video_path = await media.make_karaoke_video(
+                        chunk,
+                        voice_path,
+                        workdir / f"video_{i}.mp4",
+                        lang=prepared.lang,
+                        title=chat.get("title"),
+                        words=synth.words,
+                    )
+                else:
+                    poster = media.render_poster(
+                        chunk, workdir / f"poster_{i}.png", prepared.lang, chat.get("title")
+                    )
+                    video_path = await media.make_video(
+                        poster, voice_path, workdir / f"video_{i}.mp4"
+                    )
+                caption = chunk[:900]
+                if len(chunks) > 1:
+                    caption = f"قسمت {i}/{len(chunks)}\n{caption}"
+                if link:
+                    caption += f"\n{link}"
+                res = await _tg().send_video(
+                    chat_id, video_path, caption=caption, reply_to=message_id
+                )
+                sent_ids.append(res["message_id"])
+                video_file_id = res.get("video", {}).get("file_id")
+
+        if sent_ids:
+            store.save_render(chat_id, int(message_id or 0), sent_ids)
+
+        elapsed = round(time.time() - t0, 2)
+        store.finish_job(
+            job_id,
+            status="done",
+            engine=engine_name,
+            seconds=elapsed,
+            voice_file_id=voice_file_id,
+            video_file_id=video_file_id,
+        )
+        await store.report_job(
+            {
+                "id": job_id,
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "status": "done",
+                "engine": engine_name,
+                "mode": str(settings.get("mode")),
+                "chars": len(text),
+                "seconds": elapsed,
+                "voice_file_id": voice_file_id,
+                "video_file_id": video_file_id,
+            }
+        )
+        print(f"[post] ✅ کانال {chat_id} پست {message_id} → {engine_name} در {elapsed}s")
+
+    except Exception as exc:  # noqa: BLE001
+        elapsed = round(time.time() - t0, 2)
+        store.finish_job(job_id, status="failed", engine=engine_name, seconds=elapsed, error=str(exc))
+        await store.report_job(
+            {
+                "id": job_id,
+                "chat_id": chat_id,
+                "message_id": message_id,
+                "status": "failed",
+                "engine": engine_name,
+                "chars": len(text),
+                "seconds": elapsed,
+                "error": str(exc)[:500],
+            }
+        )
+        print(f"[post] ❌ شکست کانال {chat_id} پست {message_id}: {exc}")
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+# ─────────────────────────────────────────────────────────────
+# دستورات ادمین
+# ─────────────────────────────────────────────────────────────
+
+async def handle_command(payload: dict[str, Any]) -> None:
+    chat = payload.get("chat") or {}
+    chat_id = int(chat.get("id", 0))
+    raw = (payload.get("text") or "").strip()
+    parts = raw.split(maxsplit=1)
+    command = parts[0].lstrip("/").split("@")[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+
+    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+    reply_to = payload.get("message_id") if chat.get("type") == "private" else None
+
+    if command in {"start", "help"}:
+        await _tg().send_message(chat_id, HELP_TEXT, reply_to=reply_to)
+        return
+
+    if command == "ping":
+        await _tg().send_message(chat_id, "pong 🏓", reply_to=reply_to)
+        return
+
+    if command == "settings":
+        await _tg().send_message(
+            chat_id,
+            settings_text(settings, chat.get("title")),
+            reply_markup=kb_main(settings),
+            reply_to=reply_to,
+        )
+        return
+
+    if command == "mode":
+        if arg not in {"voice", "video", "both"}:
+            await _tg().send_message(
+                chat_id, "فرمت: /mode voice یا /mode video یا /mode both", reply_to=reply_to
+            )
+            return
+        await store.put_settings(chat_id, {"mode": arg}, meta=_meta(chat, payload))
+        await _tg().send_message(chat_id, f"✅ نوع خروجی: {arg}", reply_to=reply_to)
+        return
+
+    if command == "voice":
+        valid = {"auto", "fa-dilara", "fa-farid", "en-aria", "en-guy", "en-jenny"}
+        if arg.lower() not in valid:
+            await _tg().send_message(
+                chat_id, "فرمت: /voice auto|fa-dilara|fa-farid|en-aria|en-guy", reply_to=reply_to
+            )
+            return
+        await store.put_settings(chat_id, {"voice_id": arg.lower()}, meta=_meta(chat, payload))
+        await _tg().send_message(chat_id, f"✅ صدا: {arg}", reply_to=reply_to)
+        return
+
+    if command in {"summarize", "music", "translate"}:
+        value = _onoff(arg)
+        if value is None:
+            await _tg().send_message(chat_id, f"فرمت: /{command} on یا /{command} off", reply_to=reply_to)
+            return
+        await store.put_settings(chat_id, {command: value}, meta=_meta(chat, payload))
+        await _tg().send_message(chat_id, f"✅ {command}: {'روشن' if value else 'خاموش'}", reply_to=reply_to)
+        return
+
+    if command in {"on", "off"}:
+        value = 1 if command == "on" else 0
+        await store.put_settings(chat_id, {"enabled": value}, meta=_meta(chat, payload))
+        await _tg().send_message(
+            chat_id,
+            "✅ ربات برای این کانال فعال شد — هر پست جدید صوتی می‌شود."
+            if value
+            else "⏸ ربات برای این کانال غیرفعال شد.",
+            reply_to=reply_to,
+        )
+        return
+
+    if command == "limit":
+        if not arg.isdigit():
+            await _tg().send_message(chat_id, "فرمت: /limit 30   (0 = نامحدود)", reply_to=reply_to)
+            return
+        await store.put_settings(chat_id, {"daily_limit": int(arg)}, meta=_meta(chat, payload))
+        await _tg().send_message(chat_id, f"✅ سقف روزانه: {arg}", reply_to=reply_to)
+        return
+
+    if command == "status":
+        s = await store.get_settings(chat_id, chat)
+        st = store.stats(chat_id)
+        text = (
+            "📊 وضعیت ربات:\n"
+            f"• تبدیل موفق: {st['done']}\n"
+            f"• خطا: {st['failed']}\n"
+            f"• امروز: {st['today']}\n"
+            f"• نوع خروجی: {s.get('mode')}\n"
+            f"• وضعیت: {'فعال ✅' if s.get('enabled') else 'غیرفعال ❌'}"
+        )
+        await _tg().send_message(chat_id, text, reply_to=reply_to)
+        return
+
+    await _tg().send_message(chat_id, HELP_TEXT, reply_to=reply_to)
+
+
+def _meta(chat: dict, payload: dict) -> dict:
+    meta = {"username": chat.get("username"), "title": chat.get("title")}
+    sender = payload.get("from") or {}
+    if sender.get("id"):
+        meta["added_by"] = sender["id"]
+    return meta
+
+
+# ─────────────────────────────────────────────────────────────
+# دکمه‌های شیشه‌ای
+# ─────────────────────────────────────────────────────────────
+
+async def _admins(chat_id: int, chat_type: str) -> set[int]:
+    if chat_type == "private":
+        return set()
+    now = time.time()
+    cached = _ADMINS_CACHE.get(chat_id)
+    if cached and now - cached[1] < 60:
+        return cached[0]
+    admins = await _tg().chat_admins(chat_id)
+    _ADMINS_CACHE[chat_id] = (admins, now)
+    return admins
+
+
+async def handle_callback(payload: dict[str, Any]) -> None:
+    data = payload.get("data") or ""
+    cb_id = payload.get("callback_id") or ""
+    chat = payload.get("chat") or {}
+    chat_id = int(chat.get("id", 0))
+    message_id = payload.get("message_id")
+    sender = (payload.get("from") or {}).get("id")
+
+    parsed = parse_callback(data)
+    if not parsed or not message_id:
+        await _tg().answer_callback(cb_id)
+        return
+
+    # فقط ادمین‌های کانال می‌توانند تنظیمات را عوض کنند
+    admins = await _admins(chat_id, str(chat.get("type", "private")))
+    if admins and sender not in admins:
+        await _tg().answer_callback(cb_id, "فقط ادمین کانال می‌تواند تنظیمات را تغییر دهد.", alert=True)
+        return
+
+    section, value = parsed
+    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+
+    if section == "close":
+        await _tg().answer_callback(cb_id)
+        try:
+            await _tg().edit_message_text(chat_id, int(message_id), "✅ تنظیمات بسته شد.")
+        except TelegramError:
+            pass
+        return
+
+    if section == "back":
+        await _tg().answer_callback(cb_id)
+        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
+        return
+
+    if section == "mode":
+        if value == "open":
+            await _tg().answer_callback(cb_id)
+            await _edit(chat_id, int(message_id), settings, chat, kb_mode(settings))
+            return
+        settings = await store.put_settings(chat_id, {"mode": value}, meta=_meta(chat, payload))
+        await _tg().answer_callback(cb_id, f"نوع خروجی: {value}")
+        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
+        return
+
+    if section == "voice":
+        if value == "open":
+            await _tg().answer_callback(cb_id)
+            await _edit(chat_id, int(message_id), settings, chat, kb_voice(settings))
+            return
+        settings = await store.put_settings(chat_id, {"voice_id": value}, meta=_meta(chat, payload))
+        await _tg().answer_callback(cb_id, f"صدا: {value}")
+        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
+        return
+
+    if section == "toggle":
+        if value not in {"summarize", "music", "edit_updates", "enabled"}:
+            await _tg().answer_callback(cb_id)
+            return
+        new_val = 0 if settings.get(value) else 1
+        settings = await store.put_settings(chat_id, {value: new_val}, meta=_meta(chat, payload))
+        await _tg().answer_callback(cb_id)
+        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
+        return
+
+    await _tg().answer_callback(cb_id)
+
+
+async def _edit(chat_id: int, message_id: int, settings: dict, chat: dict, markup: dict) -> None:
+    try:
+        await _tg().edit_message_text(
+            chat_id,
+            message_id,
+            settings_text(settings, chat.get("title")),
+            reply_markup=markup,
+        )
+    except TelegramError as exc:
+        # «message is not modified» وقتی تغییری نکرده — بی‌اهمیت است
+        if "not modified" not in str(exc).lower():
+            print(f"[callback] خطا در ویرایش پیام: {exc}")

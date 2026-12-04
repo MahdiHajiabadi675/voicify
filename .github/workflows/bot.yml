@@ -1,0 +1,68 @@
+# ═════════════════════════════════════════════════════════════
+#  Voicify — اجرای رایگان روی GitHub Actions
+#
+#  • repository_dispatch : مسیر اصلی — Cloudflare Worker بعد از دریافت
+#                          پست از تلگرام، این اکشن را بیدار می‌کند.
+#  • schedule (هر ساعت)   : پشتیبان — سلامت وب‌هوک را بررسی/ترمیم می‌کند
+#                          و مخزن را «فعال» نگه می‌دارد.
+#
+#  Secrets لازم (Settings → Secrets and variables → Actions):
+#      BOT_TOKEN                توکن ربات از @BotFather
+#      WORKER_API_URL           آدرس ورکر (مثل https://voicify.xxx.workers.dev)
+#      WORKER_INTERNAL_TOKEN    همان INTERNAL_TOKEN سمت ورکر
+#      TELEGRAM_WEBHOOK_SECRET  همان secret ثبت‌شده در ورکر
+# ═════════════════════════════════════════════════════════════
+
+name: Voicify Bot
+
+on:
+  repository_dispatch:
+    types: [voicify-post]
+
+  schedule:
+    # پشتیبان هر یک ساعت (دقیقه‌ی ۷ تا تأخیرهای زمان‌بندی گیت‌هاب جبران شود)
+    - cron: "7 * * * *"
+
+  workflow_dispatch: {}
+
+# اجراها صف می‌شوند (لغو نمی‌شوند) تا پست‌های همزمان از دست نروند
+concurrency:
+  group: voicify-bot
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: service/requirements.txt
+
+      - name: ffmpeg
+        # روی ایمیج‌های ubuntu معمولاً نصب است؛ فقط در صورت نبود نصب می‌شود
+        run: which ffmpeg || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
+
+      - name: Dependencies
+        run: pip install --upgrade pip && pip install -r service/requirements.txt
+
+      - name: Run
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          WORKER_API_URL: ${{ secrets.WORKER_API_URL }}
+          WORKER_INTERNAL_TOKEN: ${{ secrets.WORKER_INTERNAL_TOKEN }}
+          INTERNAL_TOKEN: ${{ secrets.WORKER_INTERNAL_TOKEN }}
+          TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
+          VIDEO_STYLE: ${{ vars.VIDEO_STYLE || 'karaoke' }}
+          EDGE_RATE: ${{ vars.EDGE_RATE }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: python scripts/gh_run.py

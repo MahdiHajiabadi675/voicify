@@ -1,0 +1,148 @@
+"""پاک‌سازی متن پست و آماده‌سازی برای تبدیل به گفتار."""
+
+from __future__ import annotations
+
+import re
+from .speak import to_speech
+from dataclasses import dataclass
+
+# ── الگوها ──────────────────────────────────────────────────
+URL_RE = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
+TG_URL_RE = re.compile(r"(?:https?://)?(?:t\.me|telegram\.me)/\S+", re.IGNORECASE)
+MENTION_RE = re.compile(r"@[\w\d_]{4,}")
+HASHTAG_RE = re.compile(r"#([^\s#]+)")
+MD_DECOR_RE = re.compile(r"[*_`~]{1,3}")
+MULTI_SPACE_RE = re.compile(r"[ \t\u00a0]+")
+MULTI_NL_RE = re.compile(r"\n{3,}")
+
+# نکته: \u200c (فاصلهٔ نیم‌فاصله) در فارسی حیاتی است و نباید حذف شود.
+ZERO_WIDTH_RE = re.compile(r"[\u200b\u200d\u2066\u2067\u2068\u2069\ufeff]")
+
+# نسخه‌های عربی حروف که باید به معادل فارسی تبدیل شوند تا تلفظ درست شود
+ARABIC_TO_PERSIAN = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه", "إ": "ا", "أ": "ا", "ؤ": "و"})
+
+FA_CHARS_RE = re.compile(r"[\u0600-\u06FF]")
+EN_CHARS_RE = re.compile(r"[A-Za-z]")
+
+
+@dataclass
+class Prepared:
+    text: str
+    lang: str  # "fa" | "en"
+
+
+def extract(update_body: dict) -> str:
+    """متن یا کپشن یک آپدیت را برمی‌گرداند."""
+    return update_body.get("text") or update_body.get("caption") or ""
+
+
+def looks_like_command(text: str) -> bool:
+    return text.lstrip().startswith("/")
+
+
+def detect_lang(text: str, default: str = "fa") -> str:
+    """تشخیص زبان با نسبت کاراکترهای عربی/لاتین."""
+    fa = len(FA_CHARS_RE.findall(text))
+    en = len(EN_CHARS_RE.findall(text))
+    if fa == 0 and en == 0:
+        return default
+    if fa >= en * 0.35:
+        return "fa"
+    return "en"
+
+
+def clean(text: str, strip_links: bool = True) -> str:
+    """حکاکت متن خام برای موتور گفتار."""
+    if not text:
+        return ""
+    t = text.replace("\r\n", "\n").replace("\r", "\n")
+    t = ZERO_WIDTH_RE.sub("", t)
+    t = t.translate(ARABIC_TO_PERSIAN)
+    t = MD_DECOR_RE.sub("", t)          # علائم مارک‌داون
+    t = MENTION_RE.sub("", t)          # @username → حذف (گفتارش قابل فهم نیست)
+    if strip_links:
+        t = TG_URL_RE.sub(" ", t)
+        t = URL_RE.sub(" لینک ", t) if detect_lang(text) == "fa" else URL_RE.sub(" link ", t)
+    t = HASHTAG_RE.sub(r"\1", t)        # #سلام → سلام
+    t = MULTI_SPACE_RE.sub(" ", t)
+    t = MULTI_NL_RE.sub("\n\n", t)
+    # حذف خط‌هایی که فقط علامت‌اند (مثل خط جداکننده «────»)
+    lines = []
+    for line in t.split("\n"):
+        stripped = line.strip()
+        if stripped and len(set(stripped)) <= 2 and not stripped[:1].isalnum():
+            continue
+        lines.append(line)
+    return "\n".join(lines).strip()
+
+
+def prepare(text: str, voice_id: str = "auto", strip_links: bool = True) -> Prepared:
+    """پاک‌سازی + تشخیص زبان + نرمال‌سازی برای گفتار طبیعی."""
+    body = clean(text, strip_links=strip_links)
+    if voice_id == "fa-dilara" or voice_id == "fa-farid":
+        lang = "fa"
+    elif voice_id.startswith("en-"):
+        lang = "en"
+    else:
+        lang = detect_lang(body)
+    # اعداد و نمادها به شکلی تبدیل شوند که موتور گفتار روان بخواندشان
+    body = to_speech(body, lang)
+    return Prepared(text=body, lang=lang)
+
+
+# ── تقسیم پست‌های بلند ─────────────────────────────────────
+
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?؟…])\s+|\n+")
+
+
+def split_long(text: str, max_chars: int = 1400) -> list[str]:
+    """متن بلند را در مرز جمله/پاراگراف به قطعه‌های کوتاه‌تر تقسیم می‌کند."""
+    text = (text or "").strip()
+    if len(text) <= max_chars:
+        return [text] if text else []
+
+    parts: list[str] = []
+    for paragraph in text.split("\n\n"):
+        paragraph = paragraph.strip()
+        if not paragraph:
+            continue
+        if len(paragraph) <= max_chars:
+            parts.append(paragraph)
+            continue
+        buffer = ""
+        for sentence in _SENTENCE_SPLIT_RE.split(paragraph):
+            if not sentence:
+                continue
+            if len(buffer) + len(sentence) + 1 <= max_chars:
+                buffer = f"{buffer} {sentence}".strip()
+            else:
+                if buffer:
+                    parts.append(buffer)
+                buffer = sentence
+        if buffer:
+            parts.append(buffer)
+
+    # اگر هنوز قطعه‌ای بیش از حد بزرگ ماند (بدون نقطه)، اجباراً برش بزن
+    final: list[str] = []
+    for p in parts:
+        while len(p) > max_chars:
+            cut = p.rfind(" ", 0, max_chars)
+            cut = cut if cut > max_chars // 2 else max_chars
+            final.append(p[:cut].strip())
+            p = p[cut:].strip()
+        if p:
+            final.append(p)
+    return final
+
+
+def post_link(chat: dict, message_id: int | None) -> str | None:
+    """لینک پست اصلی در کانال (برای قرار دادن در کپشن)."""
+    if not message_id:
+        return None
+    username = chat.get("username")
+    if username:
+        return f"https://t.me/{username.lstrip('@')}/{message_id}"
+    cid = abs(int(chat.get("id", 0)))
+    if str(chat.get("type", "")).startswith("channel") and cid:
+        return f"https://t.me/c/{cid}/{message_id}"
+    return None

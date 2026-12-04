@@ -1,0 +1,160 @@
+# 🚀 استقرار کامل Voicify — رایگان، بدون کارت بانکی، بدون سرور شخصی
+
+> **معماری نهایی:** تلگرام → **Cloudflare Worker** (همیشه‌آنلاین) → **GitHub Actions** (اجرای رایگان)
+
+---
+
+## تصویر کلی
+
+```
+📱 پست در کانال تلگرام
+      │  وب‌هوک (چند میلی‌ثانیه)
+      ▼
+☁️  Cloudflare Worker  ──  اعتبارسنجی secret، جلوگیری از تکرار،
+   (D1: تنظیمات کانال)      خواندن تنظیمات از D1، صف (Queue)
+      │  repository_dispatch
+      ▼
+🐙  GitHub Actions      ──  نصب سریع پکیج‌ها → edge-tts → صدا
+   (رایگان، هر پست یک‌بار)   → رندر ویدیوی متحرک → ارسال به کانال
+      │
+      ▼
+📱  پیام صوتی / ویدیو در کانال
+```
+
+| لایه | سرویس | هزینه | شرط |
+|---|---|---|---|
+| وب‌هوک + صف + دیتابیس تنظیمات | Cloudflare Worker + D1 + Queues | ۰ | بدون کارت |
+| اجرای منطق (TTS/ویدیو/ارسال) | GitHub Actions | ۰ | مخزن **عمومی** |
+| TTS | edge-tts (مایکروسافت) | ۰ | — |
+| زمان‌بندی پشتیبان (ساعتی) | GitHub `schedule` | ۰ | — |
+
+**نکته:** سیستم خودت درگیر نمی‌شود و از آنجا که Actions خارج از ایران است،
+`api.telegram.org` مستقیم در دسترس است.
+
+---
+
+## گام ۰ — پیش‌نیازها (۵ دقیقه)
+
+- [ ] ربات بسازید: [@BotFather](https://t.me/BotFather) → `/newbot` → توکن را یادداشت کنید
+- [ ] حساب **Cloudflare** (رایگان، بدون کارت) → dash.cloudflare.com
+- [ ] حساب **GitHub** (رایگان) → github.com
+- [ ] دو رشته‌ی تصادفی بسازید (`openssl rand -hex 24` یا هر تولیدکننده‌ای):
+      - یکی برای `TELEGRAM_WEBHOOK_SECRET`
+      - یکی برای `INTERNAL_TOKEN`
+
+---
+
+## گام ۱ — مخزن گیت‌هاب
+
+1. github.com → **New repository**
+   - Name: `voicify`
+   - Visibility: **Public** ← مهم (اجرای نامحدود Actions فقط برای مخزن عمومی)
+   - با README خالی ساخته نشود یا شود، فرقی ندارد
+2. کد پروژه را push کنید (روی این سیستم `git` نصب است)
+
+---
+
+## گام ۲ — اسرار Actions
+
+مخزن → **Settings → Secrets and variables → Actions → New repository secret**
+
+| نام (Secret) | مقدار |
+|---|---|
+| `BOT_TOKEN` | توکن @BotFather |
+| `WORKER_API_URL` | آدرس ورکر — مثل `https://voicify.xxx.workers.dev` (بدون `/` انتهایی) |
+| `WORKER_INTERNAL_TOKEN` | همان `INTERNAL_TOKEN` |
+| `TELEGRAM_WEBHOOK_SECRET` | همان secret مرحله‌ی ۰ |
+
+و در تب **Variables**:
+
+| نام (Variable) | مقدار |
+|---|---|
+| `VIDEO_STYLE` | `karaoke` (پیش‌فرض) یا `static` |
+
+> اسرار پس از ایجاد قابل ویرایش نیستند (باید Delete و دوباره ساخت) — پس مقادیر را درست نگه دارید.
+
+---
+
+## گام ۳ — Cloudflare Worker (بدون npm، paste دستی)
+
+راهنمای تصویری: [`WORKER_DASHBOARD_FA.md`](WORKER_DASHBOARD_FA.md)
+
+1. **D1** بسازید (نام: `voicify`) → در Console محتوای `worker/schema.sql` را Execute کنید
+2. **Queues** بسازید: `voicify-jobs` + `voicify-dlq` (مصرف‌کننده‌ی `voicify-jobs` ← DLQ)
+3. **Create Worker** → کل `worker/standalone/index.js` را paste کنید
+4. **Bindings**: D1 با نام `DB` · Queue با نام `JOBS`
+5. **Variables**: `GITHUB_REPO` = `کاربر/voicify`
+6. **Secrets**:
+
+   | نام | مقدار |
+   |---|---|
+   | `TELEGRAM_WEBHOOK_SECRET` | همان مرحله ۰ |
+   | `INTERNAL_TOKEN` | همان مرحله ۰ |
+   | `GITHUB_TOKEN` | توکن GitHub — **Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate** با تیک **`repo`** |
+
+7. **Deploy** → آدرس `https://voicify-worker.YOUR.workers.dev` را یادداشت کنید
+8. آدرس را در Secret `WORKER_API_URL` گام ۲ هم بگذارید
+
+---
+
+## گام ۴ — ثبت وب‌هوک تلگرام
+
+```powershell
+python scripts/set_webhook.py `
+  --url https://voicify-worker.YOUR.workers.dev/telegram/webhook `
+  --secret <TELEGRAM_WEBHOOK_SECRET>
+```
+
+تست:
+```bash
+curl https://voicify-worker.YOUR.workers.dev/healthz      # {"ok":true,...}
+```
+
+---
+
+## گام ۵ — اتصال کانال (هیچ دستوری لازم نیست)
+
+1. ربات را در کانال **Admin** کنید (همه‌ی دسترسی‌ها)
+2. یک پست بگذارید → حدود ۱ تا ۲ دقیقه بعد:
+   - حالت `voice` → پیام صوتی
+   - حالت `video` → ویدیوی عمودی متحرک (کاراوکه)
+   - حالت `both` → هر دو
+3. در کانال `/settings` بزنید تا پنل تنظیمات باز شود
+
+---
+
+## ⏱ زمان‌بندی
+
+| رویداد | زمان | کار |
+|---|---|---|
+| هر پست | ~۱–۲ دقیقه بعد | اجرای رویدادمحور (مسیر اصلی) |
+| هر ساعت (`7 * * * *`) | ساعت‌های ۱:۰۷، ۲:۰۷ … | بررسی سلامت وب‌هوک + ترمیم + **فعال نگه‌داشتن مخزن** |
+
+> اجرای دوره‌ای از غیرفعال‌شدن زمان‌بندی توسط گیت‌هاب (پس از ۶۰ روز بی‌کاری) جلوگیری می‌کند.
+
+---
+
+## ⚠ محدودیت‌ها و نکات صادقانه
+
+| موضوع | وضعیت |
+|---|---|
+| مخزن باید **عمومی** باشد | ✅ توکن‌ها مخفی‌اند؛ فقط کد دیده می‌شود |
+| تأخیر واکنش | ۱ تا ۲ دقیقه (نصب پکیج‌ها در هر اجرا ~۴۰–۶۰ ثانیه) |
+| صف شدن اجراها | اگر چند پست همزمان بیاید، پشت سر هم اجرا می‌شوند (لغو نمی‌شوند) |
+| آمار/کووتا در دیتابیس محلی | با هر اجرا ریست می‌شود (تنظیمات کانال در D1 **پایدار** است) |
+| سقف اجرا | مخزن عمومی: نامحدود |
+| تلگرام از داخل ایران | مسدود است — ولی Actions خارج از ایران است و مشکلی ندارد |
+
+---
+
+## 🩺 عیب‌یابی
+
+| خطا | بررسی |
+|---|---|
+| پست‌ها نمی‌آیند | تب **Actions** مخزن → آیا اجرایی هست؟ |
+| `gh_run.py` → `BOT_TOKEN تنظیم نشده` | Secret را نگذاشته‌اید یا نامش اشتباه است |
+| Worker → `github 404` | `GITHUB_REPO` اشتباه است یا توکن دسترسی `repo` ندارد |
+| Worker → `github 401` | `GITHUB_TOKEN` نامعتبر/منقضی است |
+| `unauthorized` در وب‌هوک | `TELEGRAM_WEBHOOK_SECRET` یکسان نیست |
+| ویدیو متن فارسی ندارد | فونت وزیرمتن در `assets/fonts` نیست → `python scripts/get_font.py` |
+| اجرای schedule در گیت‌هاب خاکستری است | مخزن ۶۰ روز بی‌کار بوده → یک commit بزنید |

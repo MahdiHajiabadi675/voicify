@@ -1,0 +1,48 @@
+name = "voicify-worker"
+main = "src/index.ts"
+compatibility_date = "2025-09-01"
+
+# ─────────────────────────────────────────────────────────────
+#  Voicify Worker = «لایه ترافیک»
+#  • دریافت Webhook تلگرام (اعتبارسنجی secret)
+#  • خواندن/نوشتن تنظیمات کانال از D1
+#  • صف کردن Job ها و فوروارد به سرویس پایتون
+# ─────────────────────────────────────────────────────────────
+
+# ── D1 (دیتابیس رایگان) ──
+# بعد از `wrangler d1 create voicify` آیدی برگشتی را اینجا بگذارید
+[[d1_databases]]
+binding = "DB"
+database_name = "voicify"
+database_id = "REPLACE_WITH_YOUR_D1_ID"
+
+# ── Queue (صف رایگان) ──
+[[queues.producers]]
+queue = "voicify-jobs"
+binding = "JOBS"
+
+[[queues.consumers]]
+queue = "voicify-jobs"
+max_retries = 3
+dead_letter_queue = "voicify-dlq"
+
+# صف مرده (DLQ) باید به عنوان producer هم تعریف شود تا ساخته شود
+[[queues.producers]]
+queue = "voicify-dlq"
+binding = "JOBS_DLQ"
+
+# ── متغیرهای عمومی ──
+[vars]
+# آدرس سرویس پایتون (بدون اسلش انتهایی)
+SERVICE_URL = "https://REPLACE_WITH_YOUR_SERVICE_URL"
+# خروجی پیش‌فرض برای کانال‌های تازه‌اضافه‌شده
+DEFAULT_MODE = "voice"
+
+# ── اسرار (با دستور زیر تنظیم شوند) ──
+#   wrangler secret put TELEGRAM_BOT_TOKEN
+#   wrangler secret put TELEGRAM_WEBHOOK_SECRET
+#   wrangler secret put INTERNAL_TOKEN
+#
+# TELEGRAM_BOT_TOKEN     : توکنی که BotFather داده
+# TELEGRAM_WEBHOOK_SECRET: همان secret_token که هنگام setWebhook فرستادید
+# INTERNAL_TOKEN          : توکن مشترک بین Worker و سرویس پایتون

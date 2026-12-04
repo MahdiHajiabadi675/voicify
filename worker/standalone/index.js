@@ -1,0 +1,397 @@
+/**
+ * ══════════════════════════════════════════════════════════════
+ *  Voicify Worker — نسخه تک‌فایل (بدون npm / بدون build)
+ *
+ *  این فایل را در داشبورد Cloudflare → Workers & Pages → Create
+ *  → Edit code، مستقیم paste کنید.
+ *
+ *  کارها:
+ *   ۱) دریافت وب‌هوک تلگرام + اعتبارسنجی secret
+ *   ۲) خواندن/نوشتن تنظیمات کانال در D1
+ *   ۳) صف کردن Job و فرستادن به سرویس پایتون
+ *
+ *  نیازمندی‌ها (در داشبورد ساخته شوند):
+ *   • D1 database به نام voicify   → binding با نام: DB
+ *   • Queue به نام voicify-jobs    → binding با نام: JOBS
+ *   • Variable : SERVICE_URL       = آدرس سرویس پایتون (حالت جایگزین)
+ *   • Variable : GITHUB_REPO       = "کاربر/مخزن"   ← مسیر اصلی
+ *   • Secret   : GITHUB_TOKEN      = توکن GitHub با دسترسی Actions dispatch
+ *   • Secret   : TELEGRAM_WEBHOOK_SECRET
+ *   • Secret   : INTERNAL_TOKEN
+ * ══════════════════════════════════════════════════════════════
+ */
+
+// پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
+const DEFAULTS = {
+  mode: "voice",
+  voice_id: "auto",
+  summarize: 0,
+  music: 0,
+  edit_updates: 1,
+  daily_limit: 0,
+  translate: 0,
+  enabled: 1,
+};
+
+const CHANNEL_COLS = [
+  "mode",
+  "voice_id",
+  "summarize",
+  "music",
+  "edit_updates",
+  "daily_limit",
+  "translate",
+  "enabled",
+];
+
+const SELECT_SQL = `SELECT chat_id, username, title, mode, voice_id, summarize, music,
+  edit_updates, daily_limit, translate, enabled, added_by, created_at, updated_at
+  FROM channels WHERE chat_id = ?`;
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8" },
+  });
+}
+
+function verifyHeader(request, env, name) {
+  const expected = env[name];
+  if (!expected) return false; // اگر تنظیم نشده، بسته است (ایمن)
+  return request.headers.get(name === "TELEGRAM_WEBHOOK_SECRET"
+    ? "x-telegram-bot-api-secret-token"
+    : "x-internal-token") === expected;
+}
+
+function withDefaults(row, chatId) {
+  const base = {
+    chat_id: chatId,
+    username: null,
+    title: null,
+    added_by: null,
+    ...DEFAULTS,
+  };
+  if (row) Object.assign(base, row);
+  return base;
+}
+
+async function getChannel(env, chatId) {
+  const row = await env.DB.prepare(SELECT_SQL).bind(chatId).first();
+  return withDefaults(row, chatId);
+}
+
+async function upsertChannel(env, chatId, patch, meta = {}) {
+  const sets = [];
+  const binds = [];
+
+  for (const key of CHANNEL_COLS) {
+    if (key in patch) {
+      sets.push(`${key} = ?`);
+      binds.push(typeof patch[key] === "boolean" ? (patch[key] ? 1 : 0) : patch[key]);
+    }
+  }
+  if (typeof meta.username === "string") {
+    sets.push("username = ?");
+    binds.push(meta.username);
+  }
+  if (typeof meta.title === "string") {
+    sets.push("title = ?");
+    binds.push(meta.title);
+  }
+  if (typeof meta.added_by === "number") {
+    sets.push("added_by = ?");
+    binds.push(meta.added_by);
+  }
+
+  const exists = await env.DB.prepare("SELECT 1 AS x FROM channels WHERE chat_id = ?")
+    .bind(chatId)
+    .first();
+
+  if (!exists) {
+    await env.DB.prepare(
+      `INSERT INTO channels (chat_id, username, title, added_by, ${CHANNEL_COLS.join(", ")})
+       VALUES (?, ?, ?, ?, ${CHANNEL_COLS.map(() => "?").join(", ")})`
+    )
+      .bind(
+        chatId,
+        meta.username ?? null,
+        meta.title ?? null,
+        meta.added_by ?? null,
+        ...CHANNEL_COLS.map((k) => (k in patch ? patch[k] : DEFAULTS[k]))
+      )
+      .run();
+  } else if (sets.length) {
+    sets.push("updated_at = datetime('now')");
+    await env.DB.prepare(`UPDATE channels SET ${sets.join(", ")} WHERE chat_id = ?`)
+      .bind(...binds, chatId)
+      .run();
+  }
+
+  return getChannel(env, chatId);
+}
+
+async function reportJob(env, body) {
+  if (!body || !body.id || !body.chat_id) throw new Error("id و chat_id الزامی است");
+  await env.DB.prepare(
+    `INSERT INTO jobs (id, chat_id, message_id, status, engine, mode, voice_file_id,
+       video_file_id, chars, seconds, error, finished_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+     ON CONFLICT(id) DO UPDATE SET
+       status = excluded.status,
+       engine = COALESCE(excluded.engine, jobs.engine),
+       voice_file_id = COALESCE(excluded.voice_file_id, jobs.voice_file_id),
+       video_file_id = COALESCE(excluded.video_file_id, jobs.video_file_id),
+       seconds = COALESCE(excluded.seconds, jobs.seconds),
+       error = excluded.error,
+       finished_at = datetime('now')`
+  ).bind(
+    body.id,
+    body.chat_id,
+    body.message_id ?? null,
+    body.status ?? "done",
+    body.engine ?? null,
+    body.mode ?? null,
+    body.voice_file_id ?? null,
+    body.video_file_id ?? null,
+    body.chars ?? null,
+    body.seconds ?? null,
+    body.error ?? null
+  ).run();
+
+  if (body.status === "done") {
+    const day = new Date().toISOString().slice(0, 10);
+    await env.DB.prepare(
+      `INSERT INTO usage_daily (chat_id, day, count) VALUES (?, ?, 1)
+       ON CONFLICT(chat_id, day) DO UPDATE SET count = count + 1`
+    ).bind(body.chat_id, day).run();
+  }
+}
+
+function bodyOf(post) {
+  return post.text ?? post.caption ?? "";
+}
+
+function entitiesOf(post) {
+  return post.text !== undefined ? (post.entities ?? []) : (post.caption_entities ?? []);
+}
+
+function looksLikeCommand(text) {
+  return String(text || "").trimStart().startsWith("/");
+}
+
+/** تبدیل آپدیت تلگرام به Job برای سرویس پایتون */
+async function enqueuePost(env, post, settings, edit) {
+  const text = bodyOf(post);
+  const payload = {
+    kind: "post",
+    edit: !!edit,
+    chat: post.chat,
+    from: post.from,
+    message_id: post.message_id,
+    text,
+    entities: entitiesOf(post),
+    settings,
+  };
+  await env.JOBS.send(payload);
+}
+
+async function onWebhook(request, env) {
+  if (!verifyHeader(request, env, "TELEGRAM_WEBHOOK_SECRET")) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  let update;
+  try {
+    update = await request.json();
+  } catch {
+    return json({ ok: false, error: "bad_json" }, 400);
+  }
+
+  // جلوگیری از پردازش تکراری
+  try {
+    await env.DB.prepare("INSERT OR IGNORE INTO updates (update_id) VALUES (?)")
+      .bind(update.update_id)
+      .run();
+  } catch (e) {
+    console.error("dedupe:", e);
+  }
+
+  const post = update.channel_post ?? update.edited_channel_post;
+  const isEdit = !!update.edited_channel_post;
+
+  if (post) {
+    const settings = await getChannel(env, post.chat.id);
+    const text = bodyOf(post);
+
+    // دستورات (مثل /settings) همیشه فوروارد می‌شوند
+    if (looksLikeCommand(text)) {
+      await enqueuePost(env, post, settings, isEdit);
+      return json({ ok: true, queued: "command" });
+    }
+    if (!settings.enabled) return json({ ok: true, skipped: "disabled" });
+    if (isEdit && !settings.edit_updates) return json({ ok: true, skipped: "edit_off" });
+    if (!String(text).trim()) return json({ ok: true, skipped: "no_text" });
+
+    await enqueuePost(env, post, settings, isEdit);
+    return json({ ok: true, queued: "post" });
+  }
+
+  // پیام خصوصی (راهنما/پشتیبانی)
+  const msg = update.message;
+  if (msg && msg.chat?.type === "private") {
+    const settings = await getChannel(env, msg.chat.id);
+    await env.JOBS.send({
+      kind: "post",
+      edit: false,
+      chat: msg.chat,
+      from: msg.from,
+      message_id: msg.message_id,
+      text: msg.text ?? msg.caption ?? "",
+      entities: msg.entities ?? msg.caption_entities ?? [],
+      settings,
+    });
+    return json({ ok: true, queued: "private" });
+  }
+
+  // کلیک روی دکمه‌های شیشه‌ای
+  const cb = update.callback_query;
+  if (cb) {
+    const chat = cb.message?.chat;
+    const settings = chat ? await getChannel(env, chat.id) : undefined;
+    await env.JOBS.send({
+      kind: "callback",
+      callback_id: cb.id,
+      from: cb.from,
+      chat: chat ?? { id: cb.from.id, type: "private" },
+      message_id: cb.message?.message_id,
+      text: cb.message?.text ?? "",
+      data: cb.data ?? "",
+      settings,
+    });
+    return json({ ok: true, queued: "callback" });
+  }
+
+  return json({ ok: true, skipped: "ignored" });
+}
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    try {
+      if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/healthz")) {
+        return json({ ok: true, service: "voicify-worker" });
+      }
+
+      if (request.method === "POST" && url.pathname === "/telegram/webhook") {
+        return await onWebhook(request, env);
+      }
+
+      if (verifyHeader(request, env, "INTERNAL_TOKEN")) {
+        if (request.method === "POST" && url.pathname === "/internal/reports") {
+          await reportJob(env, await request.json());
+          return json({ ok: true });
+        }
+
+        const m = url.pathname.match(/^\/api\/channels\/(-?\d+)$/);
+        if (m) {
+          const chatId = Number(m[1]);
+          if (request.method === "GET") return json(await getChannel(env, chatId));
+          if (request.method === "PUT" || request.method === "POST") {
+            const patch = await request.json();
+            const meta = {
+              username: typeof patch.__username === "string" ? patch.__username : undefined,
+              title: typeof patch.__title === "string" ? patch.__title : undefined,
+              added_by: typeof patch.__added_by === "number" ? patch.__added_by : undefined,
+            };
+            delete patch.__username;
+            delete patch.__title;
+            delete patch.__added_by;
+            return json(await upsertChannel(env, chatId, patch, meta));
+          }
+        }
+      }
+
+      return json({ ok: false, error: "not_found" }, 404);
+    } catch (err) {
+      console.error("worker error:", err);
+      return json({ ok: false, error: String(err) }, 500);
+    }
+  },
+
+  /** مصرف‌کننده صف → بیدار کردن GitHub Actions (یا سرویس پایتون، اگر تنظیم شده باشد) */
+  async queue(batch, env) {
+    const repo = (env.GITHUB_REPO || "").trim();
+    const event = (env.GITHUB_EVENT || "voicify-post").trim();
+
+    // ── مسیر اصلی: GitHub repository_dispatch ──
+    if (repo) {
+      for (const msg of batch.messages) {
+        try {
+          const res = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              accept: "application/vnd.github+json",
+              authorization: `Bearer ${env.GITHUB_TOKEN || ""}`,
+              "x-github-api-version": "2022-11-28",
+            },
+            body: JSON.stringify({ event_type: event, client_payload: msg.body }),
+          });
+          if (!res.ok) {
+            const detail = (await res.text()).slice(0, 300);
+            throw new Error(`github ${res.status}: ${detail}`);
+          }
+          msg.ack();
+        } catch (err) {
+          console.error(`dispatch ناموفق (${msg.attempts}):`, err);
+          if (msg.attempts >= 3) msg.ack();
+          else msg.retry();
+        }
+      }
+      return;
+    }
+
+    // ── مسیر جایگزین: سرویس پایتونِ مستقل (حالت قدیمی) ──
+    const base = (env.SERVICE_URL || "").replace(/\/+$/, "");
+    if (!base) {
+      console.error("نه GITHUB_REPO و نه SERVICE_URL تنظیم شده");
+      await batch.ackAll();
+      return;
+    }
+    const url = `${base}/internal/job`;
+
+    for (const msg of batch.messages) {
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            "x-internal-token": env.INTERNAL_TOKEN || "",
+          },
+          body: JSON.stringify(msg.body),
+        });
+        if (!res.ok) {
+          throw new Error(`service ${res.status}: ${(await res.text()).slice(0, 200)}`);
+        }
+        msg.ack();
+      } catch (err) {
+        console.error(`forward failed (${msg.attempts}):`, err);
+        if (msg.attempts >= 3) msg.ack();
+        else msg.retry();
+      }
+    }
+  },
+
+  /** بیدار نگه‌داشتن سرویس Hugging Face (Space رایگان بعد از بی‌کاری می‌خوابد)
+   *  → در داشبورد ورکر: Settings → Triggers → Cron → عبارت `*/20 * * * *`
+   */
+  async scheduled(_event, env, ctx) {
+    const base = (env.SERVICE_URL || "").replace(/\/+$/, "");
+    if (!base) return;
+    ctx.waitUntil(
+      fetch(`${base}/health`, { headers: { "x-internal-token": env.INTERNAL_TOKEN || "" } })
+        .then((r) => console.log(`keepalive /health → ${r.status}`))
+        .catch((e) => console.error("keepalive خطا:", e))
+    );
+  },
+};
