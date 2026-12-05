@@ -532,7 +532,10 @@ export default {
   },
 
   /** بیدار نگه‌داشتن سرویس Hugging Face (Space رایگان بعد از بی‌کاری می‌خوابد)
-   *  → در داشبورد ورکر: Settings → Triggers → Cron → عبارت `*/20 * * * *`
+   *  → در داشبورد ورکر: Settings → Triggers → Cron → مثلاً هر ۲۰ دقیقه
+   *
+   *  ⚠️ دقت کنید: داخل کامنت هرگز نباید دنباله‌ی ستاره-اسلش بیاید،
+   *     وگرنه کامنت زودتر بسته می‌شود و کل فایل SyntaxError می‌دهد.
    */
   async scheduled(_event, env, ctx) {
     const base = (env.SERVICE_URL || "").replace(/\/+$/, "");
