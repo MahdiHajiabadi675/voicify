@@ -291,12 +291,144 @@ async function onWebhook(request, env) {
   return json({ ok: true, skipped: "ignored" });
 }
 
+/**
+ * 🔍 عیب‌یاب — GET /debug?key=INTERNAL_TOKEN
+ * با یک لینک در مرورگر می‌گوید کدام قطعه قطع است:
+ * D1 · جدول‌ها · صف (JOBS) · توکن گیت‌هاب · وب‌هوک تلگرام
+ */
+async function debugInfo(request, env) {
+  const url = new URL(request.url);
+  const key = url.searchParams.get("key") || "";
+  if (!env.INTERNAL_TOKEN || key !== env.INTERNAL_TOKEN) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+
+  const out = {
+    ok: true,
+    time: new Date().toISOString(),
+    bindings: { DB: !!env.DB, JOBS: !!env.JOBS },
+    secrets: {
+      TELEGRAM_WEBHOOK_SECRET: !!env.TELEGRAM_WEBHOOK_SECRET,
+      INTERNAL_TOKEN: !!env.INTERNAL_TOKEN,
+      GITHUB_TOKEN: !!env.GITHUB_TOKEN,
+      TELEGRAM_BOT_TOKEN: !!env.TELEGRAM_BOT_TOKEN,
+    },
+    vars: {
+      GITHUB_REPO: env.GITHUB_REPO || "(خالی ❌)",
+      GITHUB_EVENT: env.GITHUB_EVENT || "(پیش‌فرض: voicify-post)",
+      ADMIN_IDS: env.ADMIN_IDS || "(خالی ⚠️)",
+      GUEST_TTS: env.GUEST_TTS ?? "1 (پیش‌فرض)",
+      SERVICE_URL: env.SERVICE_URL || "(خالی — طبیعی است)",
+    },
+  };
+
+  // ── D1 ──
+  if (env.DB) {
+    try {
+      await env.DB.prepare("SELECT 1").first();
+      out.d1 = "✅ متصل";
+      out.tables = {};
+      for (const t of ["channels", "jobs", "updates", "usage_daily"]) {
+        try {
+          await env.DB.prepare(`SELECT 1 FROM ${t} LIMIT 1`).first();
+          out.tables[t] = "✅";
+        } catch {
+          out.tables[t] = "❌ جدول ساخته نشده — schema.sql اجرا نشده";
+        }
+      }
+      try {
+        const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM updates").first();
+        out.updates_received = r ? r.n : null;
+      } catch { /* بی‌اهمیت */ }
+    } catch (e) {
+      out.d1 = "❌ خطا: " + String(e);
+    }
+  } else {
+    out.d1 = "❌ BINDING با نام DB وجود ندارد";
+  }
+
+  // ── صف ──
+  if (env.JOBS) {
+    out.queue_binding =
+      typeof env.JOBS.send === "function"
+        ? "✅ producer آماده (env.JOBS.send)"
+        : "❌ send() ندارد";
+    out.queue_consumer =
+      "⚠️ اگر پیام‌ها در صف جمع می‌شوند یعنی Consumer وصل نیست: " +
+      "Worker → Settings → Bindings → JOBS → Consumer باید فعال باشد";
+  } else {
+    out.queue_binding = "❌ BINDING با نام JOBS وجود ندارد";
+  }
+
+  // ── وضعیت وب‌هوک تلگرام (فقط اگر TELEGRAM_BOT_TOKEN به‌عنوان Secret گذاشته شده) ──
+  if (env.TELEGRAM_BOT_TOKEN) {
+    try {
+      const r = await fetch(
+        `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getWebhookInfo`
+      );
+      const j = await r.json();
+      out.telegram_webhook = j.ok
+        ? {
+            url: j.result.url || "(هیچ وب‌هوکی ثبت نشده ❌)",
+            pending: j.result.pending_update_count,
+            last_error: j.result.last_error_message || "(بدون خطا ✅)",
+          }
+        : j;
+    } catch (e) {
+      out.telegram_webhook = "❌ خطا: " + String(e);
+    }
+  } else {
+    out.telegram_webhook = "(برای دیدن وضعیت وب‌هوک، توکن ربات را به‌عنوان Secret با نام TELEGRAM_BOT_TOKEN بگذار)";
+  }
+
+  // ── سلامت گیت‌هاب (بدون اجرای workflow — فقط خواندن مخزن) ──
+  if (env.GITHUB_REPO && env.GITHUB_TOKEN) {
+    try {
+      const r = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}`, {
+        headers: {
+          authorization: `Bearer ${env.GITHUB_TOKEN}`,
+          accept: "application/vnd.github+json",
+          "x-github-api-version": "2022-11-28",
+        },
+      });
+      const j = await r.json();
+      out.github = {
+        http: r.status,
+        repo: j.full_name || null,
+        private: j.private ?? null,
+        actions_enabled: j.has_actions ?? null,
+        error: j.message || null,
+      };
+      if (r.status === 200) {
+        out.github.verdict =
+          j.private === true
+            ? "⚠️ مخزن خصوصی است — Actions سهمیه محدود دارد. عمومی‌اش کن."
+            : "✅ مخزن عمومی و در دسترس";
+      } else if (r.status === 401) {
+        out.github.verdict = "❌ GITHUB_TOKEN نامعتبر است یا scope ندارد (repo لازم است)";
+      } else if (r.status === 404) {
+        out.github.verdict = "❌ GITHUB_REPO اشتباه است یا توکن به این مخزن دسترسی ندارد";
+      }
+    } catch (e) {
+      out.github = "❌ خطا: " + String(e);
+    }
+  } else {
+    out.github = "❌ GITHUB_REPO یا GITHUB_TOKEN تنظیم نشده";
+  }
+
+  return json(out, 200);
+}
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     try {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/healthz")) {
         return json({ ok: true, service: "voicify-worker" });
+      }
+
+      if (request.method === "GET" && url.pathname === "/debug") {
+        return await debugInfo(request, env);
       }
 
       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
