@@ -135,6 +135,7 @@ class Telegram:
         message_id: int,
         text: str,
         reply_markup: dict | None = None,
+        parse_mode: str | None = None,
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "chat_id": chat_id,
@@ -143,6 +144,8 @@ class Telegram:
         }
         if reply_markup:
             payload["reply_markup"] = reply_markup
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
         return await self.call("editMessageText", **payload)
 
     async def answer_callback(self, callback_id: str, text: str | None = None, alert: bool = False) -> None:

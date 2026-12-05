@@ -97,8 +97,89 @@ def kb_voice(s: dict[str, Any]) -> dict[str, Any]:
 
 
 def parse_callback(data: str) -> tuple[str, str] | None:
-    """'cfg:mode:voice' → ('mode', 'voice')"""
+    """'cfg:mode:voice' → ('mode', 'voice')   ·   'cfg:cmd:jobs' → ('cmd', 'jobs')"""
     parts = (data or "").split(":")
     if len(parts) != 3 or parts[0] != "cfg":
         return None
     return parts[1], parts[2]
+
+
+# ─────────────────────────────────────────────────────────────
+#  منوی استارت — سطوح دسترسی
+# ─────────────────────────────────────────────────────────────
+
+ROLE_BADGE = {
+    "owner": "👑 مدیر ارشد",
+    "admin": "🛡️ ادمین چت",
+    "user": "👤 کاربر عادی",
+}
+
+_MANAGE_CMDS = [
+    ("/settings", "پنل تنظیمات با دکمه‌های شیشه‌ای"),
+    ("/jobs", "آخرین تبدیل‌ها (موفق / ناموفق)"),
+    ("/stats", "آمار روزانه"),
+    ("/status", "وضعیت و تنظیمات فعلی"),
+    ("/mode voice|video|both", "نوع خروجی"),
+    ("/voice auto|fa-farid|fa-dilara", "انتخاب صدا"),
+    ("/summarize on|off", "خلاصه‌سازی متن‌های بلند"),
+    ("/music on|off", "موسیقی پس‌زمینه"),
+    ("/limit 0", "سقف روزانه (0 = نامحدود)"),
+    ("/on · /off", "فعال / غیرفعال کردن ربات"),
+]
+
+_USER_CMDS = [
+    ("/start", "شروع و همین منو"),
+    ("/help", "نمایش دوباره‌ی منو"),
+    ("/ping", "تست اتصال ربات"),
+    ("/whoami", "آیدی تلگرام و سطح دسترسی شما"),
+    ("/status", "وضعیت این گفتگو"),
+]
+
+
+def menu_text(role: str) -> str:
+    badge = ROLE_BADGE.get(role, ROLE_BADGE["user"])
+    lines = ["🎙️ *Voicify*", f"سطح دسترسی شما: {badge}", ""]
+
+    if role in ("owner", "admin"):
+        lines += ["دستورات مدیریتی:"]
+        lines += [f"`{cmd}` — {desc}" for cmd, desc in _MANAGE_CMDS]
+        if role == "owner":
+            lines += [
+                "",
+                "👑 مدیر ارشد: در همه‌ی چت‌ها و در پیام خصوصی به همه‌چیز دسترسی دارید.",
+            ]
+        else:
+            lines += ["", "🛡️ دسترسی شما به همین چت محدود است."]
+        lines += ["", "در کانال کافیست `/settings` بزنید تا پنل دکمه‌دار باز شود."]
+    else:
+        lines += ["دستورات در دسترس شما:"]
+        lines += [f"`{cmd}` — {desc}" for cmd, desc in _USER_CMDS]
+        lines += [
+            "",
+            "🔒 تنظیمات، آمار و لاگ تبدیل‌ها فقط برای مدیر ربات است.",
+            "اگر مدیر هستید، آیدی خود را با `/whoami` بگیرید و در",
+            "Secret `ADMIN_IDS` مخزن گیت‌هاب ثبت کنید.",
+        ]
+
+    lines += ["", "دکمه‌های زیر سریع‌ترند 👇"]
+    return "\n".join(lines)
+
+
+def kb_menu(role: str) -> dict[str, Any]:
+    rows: list[list[dict[str, str]]] = []
+    if role in ("owner", "admin"):
+        rows.append([
+            _btn("⚙️ تنظیمات", "cfg:cmd:settings"),
+            _btn("📊 آمار", "cfg:cmd:stats"),
+        ])
+        rows.append([
+            _btn("📋 تبدیل‌ها", "cfg:cmd:jobs"),
+            _btn("🩺 وضعیت", "cfg:cmd:status"),
+        ])
+    rows.append([
+        _btn("🆔 آیدی من", "cfg:cmd:whoami"),
+        _btn("❓ راهنما", "cfg:cmd:help"),
+    ])
+    if role in ("owner", "admin"):
+        rows.append([_btn("🔄 به‌روزرسانی منو", "cfg:cmd:menu")])
+    return {"inline_keyboard": rows}

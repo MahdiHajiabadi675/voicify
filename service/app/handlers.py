@@ -8,9 +8,18 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import engines, llm, media, store, textprep
+from . import engines, llm, media, monitor, store, textprep
 from .config import CFG
-from .settings_ui import kb_main, kb_mode, kb_voice, parse_callback, settings_text
+from .settings_ui import (
+    ROLE_BADGE,
+    kb_main,
+    kb_menu,
+    kb_mode,
+    kb_voice,
+    menu_text,
+    parse_callback,
+    settings_text,
+)
 from .tg import Telegram, TelegramError
 
 # کلاینت تلگرام در main تنظیم می‌شود
@@ -62,7 +71,7 @@ def _onoff(value: str) -> int | None:
 # دستوراتی که تغییر ایجاد می‌کنند → سطح ۱ یا ۲
 RESTRICTED_CMDS = {
     "settings", "mode", "voice", "summarize", "music",
-    "translate", "on", "off", "limit",
+    "translate", "on", "off", "limit", "jobs", "stats",
 }
 
 USER_HELP_TEXT = (
@@ -93,30 +102,35 @@ def _sender(payload: dict) -> int:
         return 0
 
 
-async def _can_manage(chat: dict, payload: dict) -> bool:
-    """آیا فرستنده اجازه‌ی تغییر/دیدن تنظیمات این چت را دارد؟"""
+async def _role(chat: dict, payload: dict) -> str:
+    """سطح دسترسی فرستنده: owner (مالک) | admin (ادمین چت) | user (کاربر عادی)"""
     sender = _sender(payload)
 
     # سطح ۱ — مالک ربات: همیشه و همه‌جا
     if sender and sender in CFG.admin_ids:
-        return True
+        return "owner"
 
     ctype = str(chat.get("type") or "")
-    chat_id = int(chat.get("id") or 0)
 
     # سطح ۳ — در پیام خصوصی، فقط مالک (بالاتر بررسی شد)
     if ctype == "private":
-        return False
+        return "user"
 
     # سطح ۲ — ادمین‌های همان کانال/گروه
+    chat_id = int(chat.get("id") or 0)
     admins = await _admins(chat_id, ctype)
     if not admins:
         # لیست ادمین‌ها در دسترس نبود (ربات ادمین نیست) → ایمن: رد می‌کنیم
-        return False
+        return "user"
     # پستِ خودِ کانال (ادمین ناشناس / ارسال از سوی کانال)
-    if sender == chat_id:
-        return True
-    return sender in admins
+    if sender and (sender in admins or sender == chat_id):
+        return "admin"
+    return "user"
+
+
+async def _can_manage(chat: dict, payload: dict) -> bool:
+    """آیا فرستنده اجازه‌ی تغییر/دیدن تنظیمات این چت را دارد؟"""
+    return await _role(chat, payload) in {"owner", "admin"}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -303,18 +317,23 @@ async def handle_command(payload: dict[str, Any]) -> None:
     settings = payload.get("settings") or await store.get_settings(chat_id, chat)
     reply_to = payload.get("message_id") if chat.get("type") == "private" else None
 
-    # ── کنترل دسترسی ──
+    # ── سطح دسترسی ──
     sender = _sender(payload)
-    is_owner = bool(sender) and sender in CFG.admin_ids
+    role = await _role(chat, payload)
 
-    if command in RESTRICTED_CMDS and not await _can_manage(chat, payload):
+    if command in RESTRICTED_CMDS and role == "user":
         await _tg().send_message(chat_id, DENY_TEXT, parse_mode="Markdown", reply_to=reply_to)
         return
 
-    if command in {"start", "help"}:
-        # در پیام خصوصی، غیرمالک فقط راهنمای محدود می‌بیند
-        text = USER_HELP_TEXT if (chat.get("type") == "private" and not is_owner) else HELP_TEXT
-        await _tg().send_message(chat_id, text, reply_to=reply_to)
+    # ── منوی اصلی (استارت / راهنما) ──
+    if command in {"start", "help", "menu"}:
+        await _tg().send_message(
+            chat_id,
+            menu_text(role),
+            parse_mode="Markdown",
+            reply_markup=kb_menu(role),
+            reply_to=reply_to,
+        )
         return
 
     if command == "ping":
@@ -322,11 +341,32 @@ async def handle_command(payload: dict[str, Any]) -> None:
         return
 
     if command == "whoami":
-        role = "👑 مدیر ربات" if is_owner else "👤 کاربر"
         await _tg().send_message(
             chat_id,
-            f"آیدی تلگرام شما: `{sender}`\nسطح دسترسی: {role}",
+            f"آیدی تلگرام شما: `{sender}`\n"
+            f"سطح دسترسی: {ROLE_BADGE.get(role, role)}\n"
+            f"چت: `{chat_id}` ({chat.get('type') or '—'})",
             parse_mode="Markdown",
+            reply_to=reply_to,
+        )
+        return
+
+    # ── مانیتورینگ ──
+    if command == "jobs":
+        await _tg().send_message(
+            chat_id,
+            await monitor.jobs_text(chat_id, str(chat.get("title") or "")),
+            reply_to=reply_to,
+        )
+        return
+
+    if command == "stats":
+        days = 14
+        if arg.isdigit() and 1 <= int(arg) <= 90:
+            days = int(arg)
+        await _tg().send_message(
+            chat_id,
+            await monitor.stats_text(chat_id, days, str(chat.get("title") or "")),
             reply_to=reply_to,
         )
         return
@@ -391,17 +431,11 @@ async def handle_command(payload: dict[str, Any]) -> None:
         return
 
     if command == "status":
-        s = await store.get_settings(chat_id, chat)
-        st = store.stats(chat_id)
-        text = (
-            "📊 وضعیت ربات:\n"
-            f"• تبدیل موفق: {st['done']}\n"
-            f"• خطا: {st['failed']}\n"
-            f"• امروز: {st['today']}\n"
-            f"• نوع خروجی: {s.get('mode')}\n"
-            f"• وضعیت: {'فعال ✅' if s.get('enabled') else 'غیرفعال ❌'}"
+        await _tg().send_message(
+            chat_id,
+            await monitor.status_text(chat_id, settings, str(chat.get("title") or "")),
+            reply_to=reply_to,
         )
-        await _tg().send_message(chat_id, text, reply_to=reply_to)
         return
 
     await _tg().send_message(chat_id, HELP_TEXT, reply_to=reply_to)
@@ -444,13 +478,27 @@ async def handle_callback(payload: dict[str, Any]) -> None:
         await _tg().answer_callback(cb_id)
         return
 
+    section, value = parsed
+    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+
+    # ── دکمه‌های منو: سطح دسترسی را خودِ دستورِ مربوطه چک می‌کند ──
+    if section == "cmd":
+        if value == "menu":
+            role = await _role(chat, payload)
+            await _tg().answer_callback(cb_id)
+            await _edit(
+                chat_id, int(message_id), settings, chat, kb_menu(role),
+                text=menu_text(role),
+            )
+            return
+        await _tg().answer_callback(cb_id)
+        await handle_command({**payload, "text": f"/{value}"})
+        return
+
     # فقط مدیر (مالک ربات یا ادمین چت) می‌تواند تنظیمات را عوض کند
     if not await _can_manage(chat, payload):
         await _tg().answer_callback(cb_id, "🔒 فقط مدیر ربات می‌تواند تنظیمات را تغییر دهد.", alert=True)
         return
-
-    section, value = parsed
-    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
 
     if section == "close":
         await _tg().answer_callback(cb_id)
@@ -498,13 +546,21 @@ async def handle_callback(payload: dict[str, Any]) -> None:
     await _tg().answer_callback(cb_id)
 
 
-async def _edit(chat_id: int, message_id: int, settings: dict, chat: dict, markup: dict) -> None:
+async def _edit(
+    chat_id: int,
+    message_id: int,
+    settings: dict,
+    chat: dict,
+    markup: dict,
+    text: str | None = None,
+) -> None:
     try:
         await _tg().edit_message_text(
             chat_id,
             message_id,
-            settings_text(settings, chat.get("title")),
+            text if text is not None else settings_text(settings, chat.get("title")),
             reply_markup=markup,
+            parse_mode="Markdown" if text is not None else None,
         )
     except TelegramError as exc:
         # «message is not modified» وقتی تغییری نکرده — بی‌اهمیت است

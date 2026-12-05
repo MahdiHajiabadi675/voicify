@@ -319,6 +319,52 @@ def stats(chat_id: int) -> dict[str, Any]:
     }
 
 
+async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
+    """آمار واقعی تبدیل‌ها: از D1 در حالت تولید، از SQLite محلی در حالت توسعه."""
+    if PRODUCTION_MODE:
+        try:
+            r = await _client().get(
+                f"{CFG.worker_api_url}/api/stats",
+                params={"chat": chat_id, "days": days},
+                headers={"x-internal-token": CFG.worker_internal_token},
+            )
+            if r.status_code == 200:
+                return r.json()
+            return {"ok": False, "error": f"HTTP {r.status_code}"}
+        except Exception as exc:  # noqa: BLE001
+            print(f"[store] خطا در خواندن آمار از Worker: {exc}")
+            return {"ok": False, "error": str(exc)}
+
+    conn = _db()
+    with _lock:
+        totals = dict(
+            conn.execute(
+                """SELECT COUNT(*) AS total,
+                          COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+                          COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+                   FROM jobs WHERE chat_id = ?""",
+                (chat_id,),
+            ).fetchone()
+        )
+        daily = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT day, count FROM usage_daily WHERE chat_id = ? ORDER BY day DESC LIMIT ?",
+                (chat_id, days),
+            ).fetchall()
+        ]
+        recent = [
+            dict(r)
+            for r in conn.execute(
+                """SELECT status, mode, engine, chars, seconds, error, message_id,
+                          created_at, finished_at
+                   FROM jobs WHERE chat_id = ? ORDER BY created_at DESC LIMIT 12""",
+                (chat_id,),
+            ).fetchall()
+        ]
+    return {"ok": True, "chat": chat_id, "totals": totals, "daily": daily, "recent": recent}
+
+
 async def close() -> None:
     if _http is not None:
         await _http.aclose()

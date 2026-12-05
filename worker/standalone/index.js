@@ -543,6 +543,50 @@ export default {
             return json(await upsertChannel(env, chatId, patch, meta));
           }
         }
+
+        // ── آمار و لاگ تبدیل‌ها (برای دستورهای /jobs و /stats در ربات) ──
+        if (request.method === "GET" && url.pathname === "/api/stats") {
+          const chat = Number(url.searchParams.get("chat") || 0);
+          const days = Math.min(Math.max(Number(url.searchParams.get("days") || 14), 1), 90);
+          const out = { ok: true, chat };
+
+          try {
+            const t = await env.DB.prepare(
+              `SELECT COUNT(*) AS total,
+                      COALESCE(SUM(CASE WHEN status = 'done'   THEN 1 ELSE 0 END), 0) AS done,
+                      COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+               FROM jobs WHERE chat_id = ?`
+            ).bind(chat).first();
+            out.totals = t || { total: 0, done: 0, failed: 0 };
+          } catch (e) {
+            out.totals_error = String(e);
+          }
+
+          try {
+            const d = await env.DB.prepare(
+              `SELECT day, count FROM usage_daily
+               WHERE chat_id = ? AND day >= date('now', ?)
+               ORDER BY day DESC`
+            ).bind(chat, `-${days} days`).all();
+            out.daily = d.results ?? [];
+          } catch (e) {
+            out.daily_error = String(e);
+          }
+
+          try {
+            const j = await env.DB.prepare(
+              `SELECT status, mode, engine, chars, seconds, error, message_id,
+                      created_at, finished_at
+               FROM jobs WHERE chat_id = ?
+               ORDER BY created_at DESC LIMIT 12`
+            ).bind(chat).all();
+            out.recent = j.results ?? [];
+          } catch (e) {
+            out.recent_error = String(e);
+          }
+
+          return json(out);
+        }
       }
 
       return json({ ok: false, error: "not_found" }, 404);
