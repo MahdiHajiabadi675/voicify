@@ -185,6 +185,660 @@ function looksLikeCommand(text) {
   return String(text || "").trimStart().startsWith("/");
 }
 
+// ══════════════════════════════════════════════════════════════
+//  پردازش دستورها درونِ خودِ ورکر — بدون بیدار کردن GitHub Actions
+//
+//  ⚠️ قانون طلایی: Actions فقط و فقط برای «تبدیل متن → صدا/ویدیو»
+//     بیدار می‌شود. دستورات، دکمه‌ها، آمار و لاگ همه‌ی اینجا
+//     و با همان D1 + API تلگرام انجام می‌شوند.
+//
+//  نیازمندی: Secret با نام TELEGRAM_BOT_TOKEN
+//  (اگر نباشد، دستورها به‌صورت خودکار به مسیر قدیمی Actions می‌روند)
+// ══════════════════════════════════════════════════════════════
+
+const RESTRICTED = new Set([
+  "settings", "mode", "voice", "summarize", "music",
+  "translate", "on", "off", "limit", "jobs", "stats",
+]);
+
+const MODES = { voice: "🔊 صوت", video: "🎬 ویدیو", both: "🔀 هر دو" };
+
+const VOICES = [
+  ["auto", "🤖 خودکار (تشخیص زبان)"],
+  ["fa-dilara", "فارسی — دیلرا (مونث)"],
+  ["fa-farid", "فارسی — فرید (مذکر)"],
+  ["en-aria", "English — Aria"],
+  ["en-guy", "English — Guy"],
+];
+
+const ROLE_BADGE = {
+  owner: "👑 مدیر ارشد",
+  admin: "🛡️ ادمین چت",
+  user: "👤 کاربر عادی",
+};
+
+const DENY =
+  "🔒 *دسترسی محدود*\n\n" +
+  "این بخش فقط برای مدیر ربات یا ادمین‌های همین چت است.\n" +
+  "دستورات مجاز برای شما: `/help` · `/ping` · `/status` · `/whoami`";
+
+const MANAGE_CMDS = [
+  ["/settings", "پنل تنظیمات با دکمه‌های شیشه‌ای"],
+  ["/jobs", "آخرین تبدیل‌ها (موفق / ناموفق)"],
+  ["/stats", "آمار روزانه"],
+  ["/status", "وضعیت و تنظیمات فعلی"],
+  ["/mode voice|video|both", "نوع خروجی"],
+  ["/voice auto|fa-farid", "انتخاب صدا"],
+  ["/summarize on|off", "خلاصه‌سازی متن‌های بلند"],
+  ["/music on|off", "موسیقی پس‌زمینه"],
+  ["/limit 0", "سقف روزانه (0 = نامحدود)"],
+  ["/on · /off", "فعال / غیرفعال کردن ربات"],
+];
+
+const USER_CMDS = [
+  ["/start", "شروع و همین منو"],
+  ["/help", "نمایش دوباره‌ی منو"],
+  ["/ping", "تست اتصال ربات"],
+  ["/whoami", "آیدی تلگرام و سطح دسترسی شما"],
+  ["/status", "وضعیت این گفتگو"],
+];
+
+function parseCommand(text) {
+  const t = String(text || "").trim();
+  if (!t.startsWith("/")) return null;
+  const sp = t.split(/\s+/);
+  return {
+    name: sp[0].slice(1).split("@")[0].toLowerCase(),
+    arg: sp.slice(1).join(" ").trim(),
+  };
+}
+
+function onoff(v) {
+  return Number(v) ? "✅ روشن" : "❌ خاموش";
+}
+
+function voiceLabel(id) {
+  const found = VOICES.find((v) => v[0] === id);
+  return found ? found[1] : String(id);
+}
+
+async function tg(env, method, body) {
+  const res = await fetch(
+    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`,
+    {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "user-agent": "voicify-worker/1.0",
+      },
+      body: JSON.stringify(body || {}),
+    }
+  );
+  let j;
+  try {
+    j = await res.json();
+  } catch {
+    j = { ok: false, error_code: res.status, description: "non-json" };
+  }
+  if (!j.ok) {
+    console.log(`tg ${method} → ${j.error_code || res.status}: ${j.description || ""}`);
+  }
+  return j;
+}
+
+function ownersOf(env) {
+  return String(env.ADMIN_IDS || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+/**
+ * سطح دسترسی: owner | admin | user
+ * @param {boolean} viaPost آیا از روی پستِ کانال آمده؟ (در کانال فقط ادمین‌ها پست می‌گذارند)
+ */
+async function roleOf(env, chat, senderId, viaPost) {
+  const sid = senderId != null && senderId !== "" ? String(senderId) : "";
+  if (sid && ownersOf(env).includes(sid)) return "owner";
+
+  const t = chat?.type;
+  if (t === "private") return "user";
+  if (t === "channel" && viaPost) return "admin";
+
+  const list = await tg(env, "getChatAdministrators", { chat_id: chat.id });
+  if (!list.ok) return "user";
+  const ids = new Set((list.result || []).map((m) => String(m.user.id)));
+  if (ids.has(sid) || (sid && sid === String(chat.id))) return "admin";
+  return "user";
+}
+
+async function send(env, chat, text, markup, parseMode) {
+  const body = { chat_id: chat.id, text: String(text).slice(0, 4096) };
+  if (markup) body.reply_markup = markup;
+  if (parseMode) body.parse_mode = parseMode;
+  return tg(env, "sendMessage", body);
+}
+
+async function editMsg(env, chatId, messageId, text, markup, parseMode) {
+  const body = {
+    chat_id: chatId,
+    message_id: messageId,
+    text: String(text).slice(0, 4096),
+  };
+  if (markup) body.reply_markup = markup;
+  if (parseMode) body.parse_mode = parseMode;
+  return tg(env, "editMessageText", body);
+}
+
+function answer(env, cbId, text, alert) {
+  const body = { callback_query_id: cbId };
+  if (text) {
+    body.text = text;
+    body.show_alert = !!alert;
+  }
+  return tg(env, "answerCallbackQuery", body);
+}
+
+// ── منو ─────────────────────────────────────────────────────
+
+function menuText(role) {
+  const lines = ["🎙️ *Voicify*", `سطح دسترسی شما: ${ROLE_BADGE[role] || role}`, ""];
+  if (role === "owner" || role === "admin") {
+    lines.push("دستورات مدیریتی:");
+    for (const [c, d] of MANAGE_CMDS) lines.push(`\`${c}\` — ${d}`);
+    lines.push(
+      "",
+      role === "owner"
+        ? "👑 مدیر ارشد: در همه‌ی چت‌ها و در پیام خصوصی به همه‌چیز دسترسی دارید."
+        : "🛡️ دسترسی شما به همین چت محدود است.",
+      "",
+      "در کانال کافیست `/settings` بزنید تا پنل دکمه‌دار باز شود."
+    );
+  } else {
+    lines.push("دستورات در دسترس شما:");
+    for (const [c, d] of USER_CMDS) lines.push(`\`${c}\` — ${d}`);
+    lines.push(
+      "",
+      "🔒 تنظیمات، آمار و لاگ تبدیل‌ها فقط برای مدیر ربات است."
+    );
+  }
+  lines.push("", "دکمه‌های زیر سریع‌ترند 👇");
+  return lines.join("\n");
+}
+
+function kbMenu(role) {
+  const full = role === "owner" || role === "admin";
+  const rows = [];
+  if (full) {
+    rows.push([
+      { text: "⚙️ تنظیمات", callback_data: "cfg:cmd:settings" },
+      { text: "📊 آمار", callback_data: "cfg:cmd:stats" },
+    ]);
+    rows.push([
+      { text: "📋 تبدیل‌ها", callback_data: "cfg:cmd:jobs" },
+      { text: "🩺 وضعیت", callback_data: "cfg:cmd:status" },
+    ]);
+  }
+  rows.push([
+    { text: "🆔 آیدی من", callback_data: "cfg:cmd:whoami" },
+    { text: "❓ راهنما", callback_data: "cfg:cmd:help" },
+  ]);
+  if (full) rows.push([{ text: "🔄 به‌روزرسانی منو", callback_data: "cfg:cmd:menu" }]);
+  return { inline_keyboard: rows };
+}
+
+// ── پنل تنظیمات ────────────────────────────────────────────
+
+function settingsText(s, title) {
+  const lines = ["⚙️ تنظیمات ربات صوتی"];
+  if (title) lines.push(`کانال: ${title}`);
+  lines.push(
+    "",
+    `🎛️ نوع خروجی: ${MODES[s.mode] || s.mode}`,
+    `🗣️ صدا: ${voiceLabel(s.voice_id)}`,
+    `✂️ خلاصه‌سازی: ${onoff(s.summarize)}`,
+    `🎵 موسیقی پس‌زمینه: ${onoff(s.music)}`,
+    `🔁 همگام‌سازی با ادیت پست: ${onoff(s.edit_updates)}`,
+    `📊 سقف روزانه: ${Number(s.daily_limit) ? `${s.daily_limit} پست در روز` : "نامحدود"}`,
+    `🚦 وضعیت: ${Number(s.enabled) ? "✅ فعال" : "❌ غیرفعال"}`,
+    "",
+    "هر پست جدیدِ کانال، بلافاصله و به‌صورت خودکار به صدا تبدیل می‌شود."
+  );
+  return lines.join("\n");
+}
+
+function kbMain(s) {
+  return {
+    inline_keyboard: [
+      [
+        { text: `🎛️ خروجی: ${MODES[s.mode] || s.mode}`, callback_data: "cfg:mode:open" },
+        { text: `🗣️ ${voiceLabel(s.voice_id)}`, callback_data: "cfg:voice:open" },
+      ],
+      [
+        { text: `✂️ خلاصه: ${s.summarize ? "✅" : "❌"}`, callback_data: "cfg:toggle:summarize" },
+        { text: `🎵 موسیقی: ${s.music ? "✅" : "❌"}`, callback_data: "cfg:toggle:music" },
+      ],
+      [
+        { text: `🔁 ادیت پست: ${s.edit_updates ? "✅" : "❌"}`, callback_data: "cfg:toggle:edit_updates" },
+        { text: `🚦 ${s.enabled ? "✅ فعال" : "❌ غیرفعال"}`, callback_data: "cfg:toggle:enabled" },
+      ],
+      [{ text: "❌ بستن", callback_data: "cfg:close" }],
+    ],
+  };
+}
+
+function kbMode(s) {
+  const rows = Object.entries(MODES).map(([k, label]) => [
+    { text: (s.mode === k ? "▶️ " : "") + label, callback_data: `cfg:mode:${k}` },
+  ]);
+  rows.push([{ text: "⬅️ بازگشت", callback_data: "cfg:back" }]);
+  return { inline_keyboard: rows };
+}
+
+function kbVoice(s) {
+  const rows = [];
+  let row = [];
+  for (const [key, label] of VOICES) {
+    row.push({
+      text: (s.voice_id === key ? "▶️ " : "") + label,
+      callback_data: `cfg:voice:${key}`,
+    });
+    if (row.length === 1) {
+      rows.push(row);
+      row = [];
+    }
+  }
+  if (row.length) rows.push(row);
+  rows.push([{ text: "⬅️ بازگشت", callback_data: "cfg:back" }]);
+  return { inline_keyboard: rows };
+}
+
+// ── مانیتورینگ ────────────────────────────────────────────
+
+async function loadStats(env, chatId, days) {
+  const out = { ok: true, chat: chatId };
+  try {
+    out.totals =
+      (await env.DB.prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+         FROM jobs WHERE chat_id = ?`
+      )
+        .bind(chatId)
+        .first()) || { total: 0, done: 0, failed: 0 };
+  } catch (e) {
+    out.totals_error = String(e);
+  }
+  try {
+    out.daily =
+      (
+        await env.DB.prepare(
+          `SELECT day, count FROM usage_daily
+           WHERE chat_id = ? AND day >= date('now', ?)
+           ORDER BY day DESC`
+        )
+          .bind(chatId, `-${days} days`)
+          .all()
+      ).results ?? [];
+  } catch (e) {
+    out.daily_error = String(e);
+  }
+  try {
+    out.recent =
+      (
+        await env.DB.prepare(
+          `SELECT status, mode, engine, chars, seconds, error, message_id,
+                  created_at, finished_at
+           FROM jobs WHERE chat_id = ?
+           ORDER BY created_at DESC LIMIT 12`
+        )
+          .bind(chatId)
+          .all()
+      ).results ?? [];
+  } catch (e) {
+    out.recent_error = String(e);
+  }
+  return out;
+}
+
+function whenTs(ts) {
+  const s = String(ts || "");
+  if (s.length >= 16 && s[4] === "-") {
+    return `${s.slice(5, 7)}/${s.slice(8, 10)} ${s.slice(11, 16)}`;
+  }
+  return s || "—";
+}
+
+async function jobsText(env, chatId, title) {
+  const d = await loadStats(env, chatId, 14);
+  const rows = d.recent || [];
+  if (!rows.length) {
+    return (
+      "📋 لاگ تبدیل‌ها\n\n" +
+      "هنوز تبدیلی ثبت نشده است.\n" +
+      "یک پست در کانال بگذارید تا اینجا نمایش داده شود."
+    );
+  }
+  const EMO = { done: "✅", failed: "❌", queued: "⏳", running: "🔄" };
+  const lines = ["📋 آخرین تبدیل‌ها"];
+  if (title) lines.push(title);
+  lines.push("");
+  for (const j of rows.slice(0, 10)) {
+    const mode = MODES[j.mode] || j.mode || "—";
+    let line =
+      `${EMO[j.status] || "•"} ${whenTs(j.created_at)} · ${mode} · ` +
+      `${Number(j.chars) || 0} نویسه` +
+      (j.seconds ? ` · ${Number(j.seconds).toFixed(1)}s` : "");
+    const err = String(j.error || "").trim();
+    if (err) line += `\n    ↳ ⚠️ ${err.slice(0, 90)}`;
+    lines.push(line);
+  }
+  const t = d.totals || {};
+  lines.push(
+    "",
+    "──────────────",
+    `✅ موفق: ${Number(t.done) || 0}`,
+    `❌ ناموفق: ${Number(t.failed) || 0}`
+  );
+  if (Number(t.failed) > 0) {
+    lines.push(
+      "",
+      "💡 خطاها را در تب Actions مخزن گیت‌هاب ببینید:",
+      "github.com/MahdiHajiabadi675/voicify/actions"
+    );
+  }
+  return lines.join("\n");
+}
+
+async function statsText(env, chatId, days, title) {
+  const d = await loadStats(env, chatId, days);
+  const t = d.totals || {};
+  const lines = [`📊 آمار ${days} روز اخیر`];
+  if (title) lines.push(title);
+  lines.push(
+    "",
+    `✅ کل تبدیل موفق: ${Number(t.done) || 0}`,
+    `❌ کل تبدیل ناموفق: ${Number(t.failed) || 0}`,
+    `📦 کل ثبت‌شده: ${Number(t.total) || 0}`
+  );
+  if ((d.daily || []).length) {
+    lines.push("", "روز به روز:");
+    for (const row of d.daily.slice(0, days)) {
+      const c = Number(row.count) || 0;
+      lines.push(`  ${row.day}  ${"█".repeat(Math.min(c, 20))} ${c}`);
+    }
+  } else {
+    lines.push("", "هنوز آمار روزانه‌ای ثبت نشده است.");
+  }
+  if (Number(t.failed) === 0 && Number(t.done) > 0) lines.push("", "همه‌چیز سالم است 🎉");
+  return lines.join("\n");
+}
+
+async function statusText(env, s, title) {
+  const d = await loadStats(env, s.chat_id, 14);
+  const t = d.totals || {};
+  const lines = ["🩺 وضعیت ربات"];
+  if (title) lines.push(`کانال: ${title}`);
+  lines.push(
+    "",
+    `🚦 وضعیت: ${Number(s.enabled) ? "✅ فعال" : "❌ غیرفعال"}`,
+    `🎛️ نوع خروجی: ${MODES[s.mode] || s.mode}`,
+    `🗣️ صدا: ${voiceLabel(s.voice_id)}`,
+    `✂️ خلاصه‌سازی: ${onoff(s.summarize)}`,
+    `🎵 موسیقی: ${onoff(s.music)}`,
+    `🔁 همگام با ادیت پست: ${onoff(s.edit_updates)}`,
+    `📊 سقف روزانه: ${Number(s.daily_limit) ? `${s.daily_limit} پست در روز` : "نامحدود"}`,
+    "",
+    "── آمار ──",
+    `✅ موفق: ${Number(t.done) || 0}`,
+    `❌ ناموفق: ${Number(t.failed) || 0}`,
+    `🕐 آخرین به‌روزرسانی تنظیمات: ${whenTs(s.updated_at)}`
+  );
+  return lines.join("\n");
+}
+
+function metaOf(chat, senderId) {
+  const meta = {};
+  if (typeof chat.username === "string") meta.username = chat.username;
+  if (typeof chat.title === "string") meta.title = chat.title;
+  if (typeof senderId === "number") meta.added_by = senderId;
+  return meta;
+}
+
+// ── اجرای دستور ────────────────────────────────────────────
+
+async function handleCommand(env, ctx) {
+  const chat = ctx.chat;
+  const senderId = ctx.senderId;
+  const cmd = parseCommand(ctx.text);
+  if (!cmd) return { ok: true, skipped: "not_command" };
+
+  const role = await roleOf(env, chat, senderId, !!ctx.viaPost);
+  const canManage = role === "owner" || role === "admin";
+  const { name, arg } = cmd;
+
+  if (RESTRICTED.has(name) && !canManage) {
+    await send(env, chat, DENY, null, "Markdown");
+    return { ok: true, handled: "denied" };
+  }
+
+  if (name === "start" || name === "help" || name === "menu") {
+    await send(env, chat, menuText(role), kbMenu(role), "Markdown");
+    return { ok: true, handled: name };
+  }
+  if (name === "ping") {
+    await send(env, chat, "pong 🏓");
+    return { ok: true, handled: "ping" };
+  }
+  if (name === "whoami") {
+    await send(
+      env,
+      chat,
+      `آیدی تلگرام شما: \`${senderId}\`\n` +
+        `سطح دسترسی: ${ROLE_BADGE[role]}\n` +
+        `چت: \`${chat.id}\` (${chat.type || "—"})`,
+      null,
+      "Markdown"
+    );
+    return { ok: true, handled: "whoami" };
+  }
+
+  const s = ctx.settings || (await getChannel(env, chat.id));
+  const title = chat.title || "";
+
+  if (name === "settings") {
+    await send(env, chat, settingsText(s, title), kbMain(s));
+    return { ok: true, handled: "settings" };
+  }
+  if (name === "jobs") {
+    await send(env, chat, await jobsText(env, chat.id, title));
+    return { ok: true, handled: "jobs" };
+  }
+  if (name === "stats") {
+    const days = /^\d+$/.test(arg) ? Math.min(Math.max(Number(arg), 1), 90) : 14;
+    await send(env, chat, await statsText(env, chat.id, days, title));
+    return { ok: true, handled: "stats" };
+  }
+  if (name === "status") {
+    await send(env, chat, await statusText(env, s, title));
+    return { ok: true, handled: "status" };
+  }
+
+  const meta = metaOf(chat, typeof senderId === "number" ? senderId : undefined);
+
+  if (name === "mode") {
+    if (!MODES[arg]) {
+      await send(env, chat, "فرمت: /mode voice یا /mode video یا /mode both");
+      return { ok: true, handled: "mode_bad" };
+    }
+    await upsertChannel(env, chat.id, { mode: arg }, meta);
+    await send(env, chat, `✅ نوع خروجی: ${MODES[arg]}`);
+    return { ok: true, handled: "mode" };
+  }
+
+  if (name === "voice") {
+    const key = String(arg).toLowerCase();
+    if (!VOICES.some((v) => v[0] === key)) {
+      await send(env, chat, "فرمت: /voice auto|fa-dilara|fa-farid|en-aria|en-guy");
+      return { ok: true, handled: "voice_bad" };
+    }
+    await upsertChannel(env, chat.id, { voice_id: key }, meta);
+    await send(env, chat, `✅ صدا: ${voiceLabel(key)}`);
+    return { ok: true, handled: "voice" };
+  }
+
+  if (name === "summarize" || name === "music" || name === "translate") {
+    const v = String(arg).trim().toLowerCase();
+    const on = ["on", "1", "yes", "روشن", "فعال"].includes(v)
+      ? 1
+      : ["off", "0", "no", "خاموش", "غیرفعال"].includes(v)
+        ? 0
+        : null;
+    if (on === null) {
+      await send(env, chat, `فرمت: /${name} on یا /${name} off`);
+      return { ok: true, handled: `${name}_bad` };
+    }
+    await upsertChannel(env, chat.id, { [name]: on }, meta);
+    await send(env, chat, `✅ ${name}: ${on ? "روشن" : "خاموش"}`);
+    return { ok: true, handled: name };
+  }
+
+  if (name === "on" || name === "off") {
+    const v = name === "on" ? 1 : 0;
+    await upsertChannel(env, chat.id, { enabled: v }, meta);
+    await send(
+      env,
+      chat,
+      v
+        ? "✅ ربات برای این کانال فعال شد — هر پست جدید صوتی می‌شود."
+        : "⏸ ربات برای این کانال غیرفعال شد."
+    );
+    return { ok: true, handled: name };
+  }
+
+  if (name === "limit") {
+    if (!/^\d+$/.test(arg)) {
+      await send(env, chat, "فرمت: /limit 30   (0 = نامحدود)");
+      return { ok: true, handled: "limit_bad" };
+    }
+    await upsertChannel(env, chat.id, { daily_limit: Number(arg) }, meta);
+    await send(env, chat, `✅ سقف روزانه: ${arg}`);
+    return { ok: true, handled: "limit" };
+  }
+
+  // دستور ناشناخته → منو
+  await send(env, chat, menuText(role), kbMenu(role), "Markdown");
+  return { ok: true, handled: "unknown" };
+}
+
+// ── کلیک دکمه‌های شیشه‌ای ──────────────────────────────────
+
+async function handleCallback(env, cb) {
+  const chat = cb.message?.chat || { id: cb.from?.id, type: "private" };
+  const messageId = cb.message?.message_id;
+  const parts = String(cb.data || "").split(":");
+
+  if (parts.length !== 3 || parts[0] !== "cfg" || !messageId) {
+    await answer(env, cb.id);
+    return { ok: true, skipped: "bad_callback" };
+  }
+  const section = parts[1];
+  const value = parts[2];
+
+  const role = await roleOf(env, chat, cb.from?.id, false);
+  const canManage = role === "owner" || role === "admin";
+  const s = await getChannel(env, chat.id);
+  const title = chat.title || "";
+
+  // دکمه‌های منو → سطح دسترسی را خودِ دستور چک می‌کند
+  if (section === "cmd") {
+    if (value === "menu") {
+      await answer(env, cb.id);
+      await editMsg(env, chat.id, messageId, menuText(role), kbMenu(role), "Markdown");
+      return { ok: true, handled: "menu" };
+    }
+    await answer(env, cb.id);
+    await handleCommand(env, {
+      chat,
+      senderId: cb.from?.id,
+      text: `/${value}`,
+      settings: s,
+      viaPost: false,
+    });
+    return { ok: true, handled: value };
+  }
+
+  if (!canManage) {
+    await answer(env, cb.id, "🔒 فقط مدیر ربات می‌تواند تنظیمات را تغییر دهد.", true);
+    return { ok: true, handled: "denied" };
+  }
+
+  if (section === "close") {
+    await answer(env, cb.id);
+    await editMsg(env, chat.id, messageId, "✅ تنظیمات بسته شد.", null);
+    return { ok: true, handled: "close" };
+  }
+
+  if (section === "back") {
+    await answer(env, cb.id);
+    await editMsg(env, chat.id, messageId, settingsText(s, title), kbMain(s));
+    return { ok: true, handled: "back" };
+  }
+
+  if (section === "mode") {
+    if (value === "open") {
+      await answer(env, cb.id);
+      await editMsg(env, chat.id, messageId, settingsText(s, title), kbMode(s));
+      return { ok: true, handled: "mode_open" };
+    }
+    if (!MODES[value]) {
+      await answer(env, cb.id);
+      return { ok: true, handled: "mode_bad" };
+    }
+    const ns = await upsertChannel(env, chat.id, { mode: value }, metaOf(chat, cb.from?.id));
+    await answer(env, cb.id, `نوع خروجی: ${MODES[value]}`);
+    await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
+    return { ok: true, handled: "mode" };
+  }
+
+  if (section === "voice") {
+    if (value === "open") {
+      await answer(env, cb.id);
+      await editMsg(env, chat.id, messageId, settingsText(s, title), kbVoice(s));
+      return { ok: true, handled: "voice_open" };
+    }
+    if (!VOICES.some((v) => v[0] === value)) {
+      await answer(env, cb.id);
+      return { ok: true, handled: "voice_bad" };
+    }
+    const ns = await upsertChannel(env, chat.id, { voice_id: value }, metaOf(chat, cb.from?.id));
+    await answer(env, cb.id, `صدا: ${voiceLabel(value)}`);
+    await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
+    return { ok: true, handled: "voice" };
+  }
+
+  if (section === "toggle") {
+    const allowed = ["summarize", "music", "edit_updates", "enabled"];
+    if (!allowed.includes(value)) {
+      await answer(env, cb.id);
+      return { ok: true, handled: "toggle_bad" };
+    }
+    const ns = await upsertChannel(
+      env,
+      chat.id,
+      { [value]: Number(s[value]) ? 0 : 1 },
+      metaOf(chat, cb.from?.id)
+    );
+    await answer(env, cb.id);
+    await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
+    return { ok: true, handled: "toggle" };
+  }
+
+  await answer(env, cb.id);
+  return { ok: true, handled: "unknown" };
+}
+
 /** تبدیل آپدیت تلگرام به Job برای سرویس پایتون */
 async function enqueuePost(env, post, settings, edit) {
   const text = bodyOf(post);
@@ -229,9 +883,19 @@ async function onWebhook(request, env) {
     const settings = await getChannel(env, post.chat.id);
     const text = bodyOf(post);
 
-    // دستورات (مثل /settings) همیشه فوروارد می‌شوند
+    // ── دستورات داخل خودِ ورکر اجرا می‌شوند (Actions بیدار نمی‌شود) ──
     if (looksLikeCommand(text)) {
-      await enqueuePost(env, post, settings, isEdit);
+      if (env.TELEGRAM_BOT_TOKEN) {
+        const out = await handleCommand(env, {
+          chat: post.chat,
+          senderId: post.from?.id,
+          text: String(text),
+          settings,
+          viaPost: true,
+        });
+        return json(out);
+      }
+      await enqueuePost(env, post, settings, isEdit); // مسیر قدیمی
       return json({ ok: true, queued: "command" });
     }
     if (!settings.enabled) return json({ ok: true, skipped: "disabled" });
@@ -245,6 +909,19 @@ async function onWebhook(request, env) {
   // پیام خصوصی (راهنما/پشتیبانی)
   const msg = update.message;
   if (msg && msg.chat?.type === "private") {
+    const text = String(msg.text ?? msg.caption ?? "");
+
+    // ── دستورات داخل خودِ ورکر اجرا می‌شوند (Actions بیدار نمی‌شود) ──
+    if (env.TELEGRAM_BOT_TOKEN && looksLikeCommand(text)) {
+      const out = await handleCommand(env, {
+        chat: msg.chat,
+        senderId: msg.from?.id,
+        text,
+        viaPost: false,
+      });
+      return json(out);
+    }
+
     // ── کنترل دسترسی در مرحله‌ی Worker (صرفه‌جویی در اجرای Actions) ──
     // GUEST_TTS=0  → فقط آیدی‌های ADMIN_IDS اجازه‌ی تبدیل متن به صدا دارند
     const owners = String(env.ADMIN_IDS || "")
@@ -255,9 +932,7 @@ async function onWebhook(request, env) {
     );
     const isOwner = senderId !== "" && owners.includes(senderId);
 
-    // دستورات همیشه فوروارد می‌شوند تا سرویس پاسخ «دسترسی محدود» بفرستد
-    // (کنترل دقیق دستورات داخل سرویس انجام می‌شود)
-    if (!isOwner && guestOff && !/^\s*\//.test(String(msg.text ?? msg.caption ?? ""))) {
+    if (!isOwner && guestOff) {
       console.log(`پیام خصوصی کاربر غیرمجاز ${senderId} نادیده گرفته شد`);
       return json({ ok: true, skipped: "guest" });
     }
@@ -280,6 +955,13 @@ async function onWebhook(request, env) {
   const cb = update.callback_query;
   if (cb) {
     const chat = cb.message?.chat;
+
+    // ── دکمه‌ها داخل خودِ ورکر (بدون بیدار کردن Actions) ──
+    if (env.TELEGRAM_BOT_TOKEN) {
+      const out = await handleCallback(env, cb);
+      return json(out);
+    }
+
     const settings = chat ? await getChannel(env, chat.id) : undefined;
     await env.JOBS.send({
       kind: "callback",

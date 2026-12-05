@@ -92,7 +92,14 @@
    |---|---|
    | `TELEGRAM_WEBHOOK_SECRET` | همان مرحله ۰ |
    | `INTERNAL_TOKEN` | همان مرحله ۰ |
+   | `TELEGRAM_BOT_TOKEN` | **توکن ربات** — ⚠️ **اجباری**: بدون این Secret دستورها و دکمه‌ها از مسیر قدیمی و GitHub Actions عبور می‌کنند و با هر `/start` یک اجرای Actions می‌سوزد |
    | `GITHUB_TOKEN` | توکن GitHub — **Settings → Developer settings → Personal access tokens → Tokens (classic) → Generate** با تیک **`repo`** |
+
+   **Variables** (بخش Settings → Variables):
+   `GITHUB_REPO` = `کاربر/voicify` · `ADMIN_IDS` = آیدی عددی شما · `GUEST_TTS` = `1`
+
+> **قانون طلایی:** GitHub Actions **فقط و فقط** برای «تبدیل متن → صدا/ویدیو» بیدار می‌شود.
+> همه‌ی دستورها، دکمه‌ها، آمار و لاگ‌ها داخل خودِ ورکر با D1 انجام می‌شوند → مصرف سهمیه‌ی رایگان صفر.
 
 7. **Deploy** → آدرس `https://voicify-worker.YOUR.workers.dev` را یادداشت کنید
 8. آدرس را در Secret `WORKER_API_URL` گام ۲ هم بگذارید
