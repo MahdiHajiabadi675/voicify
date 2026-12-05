@@ -76,8 +76,14 @@ function withDefaults(row, chatId) {
 }
 
 async function getChannel(env, chatId) {
-  const row = await env.DB.prepare(SELECT_SQL).bind(chatId).first();
-  return withDefaults(row, chatId);
+  try {
+    const row = await env.DB.prepare(SELECT_SQL).bind(chatId).first();
+    return withDefaults(row, chatId);
+  } catch (e) {
+    // اگر جدول هنوز ساخته نشده، کل وب‌هوک 500 نشود — با پیش‌فرض‌ها ادامه بده
+    console.error("getChannel:", e);
+    return withDefaults(null, chatId);
+  }
 }
 
 async function upsertChannel(env, chatId, patch, meta = {}) {
@@ -292,6 +298,67 @@ async function onWebhook(request, env) {
 }
 
 /**
+ * 🛠 ساخت خودکار جدول‌ها — GET /migrate?key=INTERNAL_TOKEN
+ * جایگزین paste دستی schema.sql در کنسول D1 (که ممکن است نیمه‌کاره اجرا شود).
+ */
+const MIGRATE_SQL = [
+  `CREATE TABLE IF NOT EXISTS channels (
+     chat_id INTEGER PRIMARY KEY, username TEXT, title TEXT,
+     mode TEXT NOT NULL DEFAULT 'voice', voice_id TEXT NOT NULL DEFAULT 'auto',
+     summarize INTEGER NOT NULL DEFAULT 0, music INTEGER NOT NULL DEFAULT 0,
+     edit_updates INTEGER NOT NULL DEFAULT 1, daily_limit INTEGER NOT NULL DEFAULT 0,
+     translate INTEGER NOT NULL DEFAULT 0, enabled INTEGER NOT NULL DEFAULT 1,
+     added_by INTEGER,
+     created_at TEXT NOT NULL DEFAULT (datetime('now')),
+     updated_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+  `CREATE TABLE IF NOT EXISTS jobs (
+     id TEXT PRIMARY KEY, chat_id INTEGER, message_id INTEGER, status TEXT,
+     engine TEXT, mode TEXT, voice_file_id TEXT, video_file_id TEXT,
+     chars INTEGER, seconds REAL, error TEXT,
+     created_at TEXT NOT NULL DEFAULT (datetime('now')), finished_at TEXT)`,
+  `CREATE INDEX IF NOT EXISTS idx_jobs_chat ON jobs(chat_id, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS updates (
+     update_id INTEGER PRIMARY KEY,
+     seen_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+  `CREATE TABLE IF NOT EXISTS usage_daily (
+     chat_id INTEGER NOT NULL, day TEXT NOT NULL,
+     count INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (chat_id, day))`,
+];
+
+async function runMigrate(request, env) {
+  const url = new URL(request.url);
+  const key = url.searchParams.get("key") || "";
+  if (!env.INTERNAL_TOKEN || key !== env.INTERNAL_TOKEN) {
+    return json({ ok: false, error: "unauthorized" }, 401);
+  }
+  if (!env.DB) return json({ ok: false, error: "BINDING DB وجود ندارد" }, 500);
+
+  const steps = [];
+  for (const sql of MIGRATE_SQL) {
+    const name = (sql.match(/(TABLE|INDEX) IF NOT EXISTS\s+(\w+)/i) || [])[2] || "?";
+    try {
+      await env.DB.prepare(sql).run();
+      steps.push({ name, result: "✅ اجرا شد" });
+    } catch (e) {
+      steps.push({ name, result: "❌ " + String(e) });
+    }
+  }
+
+  // بررسی نهایی
+  const tables = {};
+  for (const t of ["channels", "jobs", "updates", "usage_daily"]) {
+    try {
+      await env.DB.prepare(`SELECT 1 FROM ${t} LIMIT 1`).first();
+      tables[t] = "✅";
+    } catch {
+      tables[t] = "❌";
+    }
+  }
+  return json({ ok: true, steps, tables }, 200);
+}
+
+/**
  * 🔍 عیب‌یاب — GET /debug?key=INTERNAL_TOKEN
  * با یک لینک در مرورگر می‌گوید کدام قطعه قطع است:
  * D1 · جدول‌ها · صف (JOBS) · توکن گیت‌هاب · وب‌هوک تلگرام
@@ -386,12 +453,26 @@ async function debugInfo(request, env) {
     try {
       const r = await fetch(`https://api.github.com/repos/${env.GITHUB_REPO}`, {
         headers: {
+          // ⚠️ GitHub API بدون User-Agent درخواست را رد می‌کند (403)
+          "user-agent": "voicify-worker/1.0",
           authorization: `Bearer ${env.GITHUB_TOKEN}`,
           accept: "application/vnd.github+json",
           "x-github-api-version": "2022-11-28",
         },
       });
-      const j = await r.json();
+      const raw = await r.text();
+      let j;
+      try {
+        j = JSON.parse(raw);
+      } catch {
+        out.github = {
+          http: r.status,
+          verdict:
+            "❌ گیت‌هاب جواب غیر-JSON داد (معمولاً 403 = مشکل User-Agent یا مسدودی): " +
+            raw.slice(0, 160),
+        };
+        return json(out, 200);
+      }
       out.github = {
         http: r.status,
         repo: j.full_name || null,
@@ -429,6 +510,10 @@ export default {
 
       if (request.method === "GET" && url.pathname === "/debug") {
         return await debugInfo(request, env);
+      }
+
+      if (request.method === "GET" && url.pathname === "/migrate") {
+        return await runMigrate(request, env);
       }
 
       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
@@ -479,6 +564,8 @@ export default {
           const res = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
             method: "POST",
             headers: {
+              // ⚠️ GitHub API بدون User-Agent درخواست را رد می‌کند (403)
+              "user-agent": "voicify-worker/1.0",
               "content-type": "application/json",
               accept: "application/vnd.github+json",
               authorization: `Bearer ${env.GITHUB_TOKEN || ""}`,
