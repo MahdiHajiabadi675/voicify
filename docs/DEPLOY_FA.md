@@ -101,14 +101,42 @@
 
 ## گام ۴ — ثبت وب‌هوک تلگرام
 
+### روش ۱ — پاورشل (روی ویندوز، فوری) ⭐
+
+اسکریپت آماده است: [`scripts/set_webhook.ps1`](../scripts/set_webhook.ps1)
+
 ```powershell
-python scripts/set_webhook.py `
-  --url https://voicify-worker.YOUR.workers.dev/telegram/webhook `
-  --secret <TELEGRAM_WEBHOOK_SECRET>
+cd "C:\Users\m hajiabadi\Documents\Default Project\voicify"
+
+.\scripts\set_webhook.ps1 `
+  -BotToken "123456:AAH..." `
+  -WebhookUrl "https://voicify-worker.YOUR.workers.dev/telegram/webhook" `
+  -Secret "YOUR_TELEGRAM_WEBHOOK_SECRET"
 ```
 
-تست:
-```bash
+فقط وضعیت را ببینید:
+```powershell
+.\scripts\set_webhook.ps1 -BotToken "123456:AAH..." -Info
+```
+
+اگر اتصال برقرار نشد (پیام «اتصال برقرار نشد»)، پراکسی بدهید:
+```powershell
+.\scripts\set_webhook.ps1 -BotToken "..." -WebhookUrl "..." -Secret "..." -Proxy "http://127.0.0.1:10808"
+```
+
+> اجرای فایل‌های ps1 اگر با خطای ExecutionPolicy مواجه شد:
+> ```powershell
+> powershell -ExecutionPolicy Bypass -File .\scripts\set_webhook.ps1 -BotToken "..." -WebhookUrl "..." -Secret "..."
+> ```
+
+### روش ۲ — خودکار از GitHub Actions (بدون نیاز به ویندوز)
+
+تب **Actions** مخزن → **Run workflow** → در لاگ دنبال `[keepalive] ✅ وب‌هوک دوباره ثبت شد` بگردید.
+
+### تست
+
+```powershell
+.\scripts\set_webhook.ps1 -BotToken "..." -Info
 curl https://voicify-worker.YOUR.workers.dev/healthz      # {"ok":true,...}
 ```
 
