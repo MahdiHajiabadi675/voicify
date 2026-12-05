@@ -64,5 +64,7 @@ jobs:
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           VIDEO_STYLE: ${{ vars.VIDEO_STYLE || 'karaoke' }}
           EDGE_RATE: ${{ vars.EDGE_RATE }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          GUEST_TTS: ${{ vars.GUEST_TTS || '1' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/gh_run.py

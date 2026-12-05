@@ -31,6 +31,7 @@ HELP_TEXT = (
     "/music on|off — موسیقی پس‌زمینه\n"
     "/limit 0 — سقف روزانه (0 = نامحدود)\n"
     "/status — آمار و وضعیت\n"
+    "/whoami — نمایش آیدی تلگرام شما\n"
     "/on و /off — فعال/غیرفعال کردن ربات برای کانال"
 )
 
@@ -48,6 +49,74 @@ def _onoff(value: str) -> int | None:
     if v in {"off", "0", "no", "خاموش", "غیرفعال"}:
         return 0
     return None
+
+
+# ─────────────────────────────────────────────────────────────
+#  کنترل دسترسی — سه سطح
+#
+#   سطح ۱ — مالک (ADMIN_IDS) : همه‌جا و همه‌چیز؛ پنل در پیام خصوصی
+#   سطح ۲ — ادمین چت        : تنظیمات همان کانال/گروه
+#   سطح ۳ — کاربر عادی      : فقط /start /help /ping /status /whoami
+# ─────────────────────────────────────────────────────────────
+
+# دستوراتی که تغییر ایجاد می‌کنند → سطح ۱ یا ۲
+RESTRICTED_CMDS = {
+    "settings", "mode", "voice", "summarize", "music",
+    "translate", "on", "off", "limit",
+}
+
+USER_HELP_TEXT = (
+    "🎙️ *Voicify* — تبدیل خودکار پست‌های کانال به صدا و ویدیو\n\n"
+    "⚠️ شما دسترسی محدودی دارید.\n\n"
+    "دستورات در دسترس:\n"
+    "/start — شروع\n"
+    "/help — همین راهنما\n"
+    "/ping — تست اتصال\n"
+    "/status — وضعیت\n"
+    "/whoami — نمایش آیدی تلگرام شما\n\n"
+    "⚙️ تنظیمات و پنل مدیریت فقط برای مدیر ربات در دسترس است."
+)
+
+DENY_TEXT = (
+    "🔒 *دسترسی محدود*\n\n"
+    "این بخش فقط برای مدیر ربات یا ادمین‌های همین چت است.\n"
+    "دستورات مجاز برای شما: `/help` · `/ping` · `/status` · `/whoami`"
+)
+
+
+def _sender(payload: dict) -> int:
+    """آیدی کاربر فرستنده (۰ = نامشخص)."""
+    f = payload.get("from") or {}
+    try:
+        return int(f.get("id") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+async def _can_manage(chat: dict, payload: dict) -> bool:
+    """آیا فرستنده اجازه‌ی تغییر/دیدن تنظیمات این چت را دارد؟"""
+    sender = _sender(payload)
+
+    # سطح ۱ — مالک ربات: همیشه و همه‌جا
+    if sender and sender in CFG.admin_ids:
+        return True
+
+    ctype = str(chat.get("type") or "")
+    chat_id = int(chat.get("id") or 0)
+
+    # سطح ۳ — در پیام خصوصی، فقط مالک (بالاتر بررسی شد)
+    if ctype == "private":
+        return False
+
+    # سطح ۲ — ادمین‌های همان کانال/گروه
+    admins = await _admins(chat_id, ctype)
+    if not admins:
+        # لیست ادمین‌ها در دسترس نبود (ربات ادمین نیست) → ایمن: رد می‌کنیم
+        return False
+    # پستِ خودِ کانال (ادمین ناشناس / ارسال از سوی کانال)
+    if sender == chat_id:
+        return True
+    return sender in admins
 
 
 # ─────────────────────────────────────────────────────────────
@@ -69,6 +138,14 @@ async def handle_post(payload: dict[str, Any]) -> None:
         return
     if payload.get("edit") and not settings.get("edit_updates", 1):
         return
+
+    # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
+    # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
+    if str(chat.get("type") or "") == "private":
+        sender = _sender(payload)
+        if sender not in CFG.admin_ids and not CFG.guest_tts:
+            print(f"[access] پیام خصوصی کاربر غیرمجاز {sender} نادیده گرفته شد")
+            return
 
     prepared = textprep.prepare(text, str(settings.get("voice_id", "auto")))
     if not prepared.text.strip():
@@ -226,12 +303,32 @@ async def handle_command(payload: dict[str, Any]) -> None:
     settings = payload.get("settings") or await store.get_settings(chat_id, chat)
     reply_to = payload.get("message_id") if chat.get("type") == "private" else None
 
+    # ── کنترل دسترسی ──
+    sender = _sender(payload)
+    is_owner = bool(sender) and sender in CFG.admin_ids
+
+    if command in RESTRICTED_CMDS and not await _can_manage(chat, payload):
+        await _tg().send_message(chat_id, DENY_TEXT, parse_mode="Markdown", reply_to=reply_to)
+        return
+
     if command in {"start", "help"}:
-        await _tg().send_message(chat_id, HELP_TEXT, reply_to=reply_to)
+        # در پیام خصوصی، غیرمالک فقط راهنمای محدود می‌بیند
+        text = USER_HELP_TEXT if (chat.get("type") == "private" and not is_owner) else HELP_TEXT
+        await _tg().send_message(chat_id, text, reply_to=reply_to)
         return
 
     if command == "ping":
         await _tg().send_message(chat_id, "pong 🏓", reply_to=reply_to)
+        return
+
+    if command == "whoami":
+        role = "👑 مدیر ربات" if is_owner else "👤 کاربر"
+        await _tg().send_message(
+            chat_id,
+            f"آیدی تلگرام شما: `{sender}`\nسطح دسترسی: {role}",
+            parse_mode="Markdown",
+            reply_to=reply_to,
+        )
         return
 
     if command == "settings":
@@ -347,10 +444,9 @@ async def handle_callback(payload: dict[str, Any]) -> None:
         await _tg().answer_callback(cb_id)
         return
 
-    # فقط ادمین‌های کانال می‌توانند تنظیمات را عوض کنند
-    admins = await _admins(chat_id, str(chat.get("type", "private")))
-    if admins and sender not in admins:
-        await _tg().answer_callback(cb_id, "فقط ادمین کانال می‌تواند تنظیمات را تغییر دهد.", alert=True)
+    # فقط مدیر (مالک ربات یا ادمین چت) می‌تواند تنظیمات را عوض کند
+    if not await _can_manage(chat, payload):
+        await _tg().answer_callback(cb_id, "🔒 فقط مدیر ربات می‌تواند تنظیمات را تغییر دهد.", alert=True)
         return
 
     section, value = parsed

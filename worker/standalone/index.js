@@ -239,6 +239,23 @@ async function onWebhook(request, env) {
   // پیام خصوصی (راهنما/پشتیبانی)
   const msg = update.message;
   if (msg && msg.chat?.type === "private") {
+    // ── کنترل دسترسی در مرحله‌ی Worker (صرفه‌جویی در اجرای Actions) ──
+    // GUEST_TTS=0  → فقط آیدی‌های ADMIN_IDS اجازه‌ی تبدیل متن به صدا دارند
+    const owners = String(env.ADMIN_IDS || "")
+      .split(",").map((s) => s.trim()).filter(Boolean);
+    const senderId = msg.from?.id != null ? String(msg.from.id) : "";
+    const guestOff = ["0", "false", "off", "no"].includes(
+      String(env.GUEST_TTS ?? "1").toLowerCase()
+    );
+    const isOwner = senderId !== "" && owners.includes(senderId);
+
+    // دستورات همیشه فوروارد می‌شوند تا سرویس پاسخ «دسترسی محدود» بفرستد
+    // (کنترل دقیق دستورات داخل سرویس انجام می‌شود)
+    if (!isOwner && guestOff && !/^\s*\//.test(String(msg.text ?? msg.caption ?? ""))) {
+      console.log(`پیام خصوصی کاربر غیرمجاز ${senderId} نادیده گرفته شد`);
+      return json({ ok: true, skipped: "guest" });
+    }
+
     const settings = await getChannel(env, msg.chat.id);
     await env.JOBS.send({
       kind: "post",

@@ -63,12 +63,30 @@ class Config:
     # سبک ویدیو: "karaoke" (متحرک، خط همزمان با خواندن) یا "static" (تصویر ثابت)
     video_style: str = "karaoke"
 
+    # ── کنترل دسترسی ──
+    # آیدی تلگرام مدیر اصلی (مالک ربات) — با کاما جدا شود: "123456789,987654321"
+    # فقط او در پیام خصوصی به پنل /settings دسترسی دارد.
+    admin_ids: set[int] = field(default_factory=set)
+    # آیا کاربران عادی هم بتوانند در پیام خصوصی متن بفرستند و صدا بگیرند؟
+    # 0 = خیر (فقط مالک) — جلوگیری از مصرف بی‌جهت Actions
+    guest_tts: bool = True
+
     # صف داخلی سرویس
     queue_size: int = 200
 
 
 def _path(value: str | None, default: str) -> Path:
     return Path(value).expanduser() if value and value.strip() else Path(default)
+
+
+def _ids(value: str | None) -> set[int]:
+    """«123, 456» یا «123 456» → {123, 456} — موارد نامعتبر نادیده گرفته می‌شوند."""
+    out: set[int] = set()
+    for part in (value or "").replace(";", ",").replace(" ", ",").split(","):
+        part = part.strip()
+        if part.lstrip("-").isdigit() and part not in {"-", ""}:
+            out.add(int(part))
+    return out
 
 
 _config = Config(
@@ -90,6 +108,8 @@ _config = Config(
     video_fps=int(os.getenv("VIDEO_FPS", "30")),
     video_preset=(os.getenv("VIDEO_PRESET", "veryfast").strip() or "veryfast"),
     video_style=(os.getenv("VIDEO_STYLE", "karaoke").strip().lower() or "karaoke"),
+    admin_ids=_ids(os.getenv("ADMIN_IDS", "")),
+    guest_tts=_bool(os.getenv("GUEST_TTS"), True),
     queue_size=int(os.getenv("QUEUE_SIZE", "200")),
 )
 
