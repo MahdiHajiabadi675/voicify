@@ -22,7 +22,7 @@
  */
 
 // پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
-const VERSION = "2026-12-07.1";
+const VERSION = "2026-12-07.2";
 
 const DEFAULTS = {
   mode: "voice",
@@ -140,7 +140,12 @@ async function getSettings(env, chat) {
   const global = withDefaults(await rawSettings(env, GLOBAL_ID), GLOBAL_ID);
 
   if (isPrivateChat(chat)) {
-    return { ...global, chat_id: GLOBAL_ID, scope: "global", overridden: [] };
+    const out = { ...global, chat_id: GLOBAL_ID, scope: "global", overridden: [] };
+    // ⚠️ کانال‌هایی که مقادیر اختصاصی (قدیمی یا عمدی) دارند، پیش‌فرض
+    //    سراسری را «سایه» می‌زنند — مالک باید آن‌ها را ببیند وگرنه
+    //    فکر می‌کند تنظیماتش اعمال نمی‌شود!
+    out.overrides = await listOverrides(env, global);
+    return out;
   }
 
   const row = await rawSettings(env, chat.id);
@@ -155,6 +160,35 @@ async function getSettings(env, chat) {
     ? CHANNEL_COLS.filter((k) => row[k] !== undefined && row[k] !== null && row[k] !== global[k])
     : [];
   return merged;
+}
+
+/** لیست کانال‌هایی که نسبت به تنظیمات سراسری سری (override) دارند */
+async function listOverrides(env, global) {
+  const out = [];
+  try {
+    const rows =
+      (
+        await env.DB.prepare(
+          `SELECT chat_id, title, username, ${CHANNEL_COLS.join(", ")}
+           FROM channels WHERE chat_id <> 0`
+        ).all()
+      ).results ?? [];
+    for (const r of rows) {
+      const keys = CHANNEL_COLS.filter(
+        (k) => r[k] !== undefined && r[k] !== null && r[k] !== global[k]
+      );
+      if (keys.length) {
+        out.push({
+          chat_id: Number(r.chat_id),
+          title: String(r.title || r.username || "").trim() || String(r.chat_id),
+          keys,
+        });
+      }
+    }
+  } catch (e) {
+    console.error("listOverrides:", e);
+  }
+  return out;
 }
 
 /** نوشتن تنظیمات در دامنه‌ی درست (خصوصی → سراسری) */
@@ -521,6 +555,20 @@ function settingsText(s, title) {
   if (!scope && !ov.length) {
     lines.push("📦 هنوز تنظیم اختصاصی‌ای ثبت نشده — از مقادیر سراسری پیروی می‌کند.");
   }
+  // ⚠️ در پنل سراسری: کانال‌هایی که مقادیر اختصاصی دارند و تغییرات
+  //    سراسری را نادیده می‌گیرند (ریشه‌ی اصلی «تنظیمات اعمال نمی‌شود»)
+  const ovr = Array.isArray(s.overrides) ? s.overrides : [];
+  if (scope && ovr.length) {
+    lines.push(
+      "",
+      `⚠️ ${ovr.length} کانال تنظیم اختصاصی (سری) دارند و فعلاً این مقادیر را نادیده می‌گیرند:`
+    );
+    for (const o of ovr.slice(0, 6)) {
+      lines.push(`   • ${String(o.title).slice(0, 20)} ← ${o.keys.map((k) => FIELD_LABELS[k] || k).join("، ")}`);
+    }
+    if (ovr.length > 6) lines.push(`   … و ${ovr.length - 6} کانال دیگر`);
+    lines.push("   💡 با دکمه‌ی زیر همه را به مقادیر سراسری برگردانید.");
+  }
   lines.push(
     "",
     `🎛️ نوع خروجی: ${MODES[s.mode] || s.mode}`,
@@ -554,6 +602,11 @@ function kbMain(s) {
       { text: `🚦 ${s.enabled ? "✅ فعال" : "❌ غیرفعال"}`, callback_data: "cfg:toggle:enabled" },
     ],
   ];
+  const ovr = Array.isArray(s.overrides) ? s.overrides : [];
+  if (scope && ovr.length) {
+    // همه‌ی کانال‌ها را به مقادیر سراسری برگردان (فقط مالک اجازه دارد)
+    rows.push([{ text: `🧹 برگرداندن ${ovr.length} کانال به سراسری`, callback_data: "cfg:purge" }]);
+  }
   if (!scope) {
     // کانال/گروه: امکان بازگشت به مقادیر سراسری
     rows.push([{ text: "↩️ بازگشت به تنظیمات سراسری", callback_data: "cfg:reset" }]);
@@ -926,6 +979,18 @@ async function adminDetailText(env, chatId) {
        FROM jobs WHERE chat_id = ?`
     ).bind(chatId).first().catch(() => null)) || {};
   const title = String(s.title || s.username || "").trim() || String(chatId);
+  // سری‌های اختصاصی این کانال نسبت به تنظیمات سراسری
+  let ovLine = "";
+  try {
+    const g = await rawSettings(env, GLOBAL_ID);
+    if (g && row) {
+      const keys = CHANNEL_COLS.filter(
+        (k) => row[k] !== undefined && row[k] !== null && row[k] !== g[k]
+      );
+      if (keys.length) ovLine = `📦 سری نسبت به سراسری: ${keys.map((k) => FIELD_LABELS[k] || k).join("، ")}`;
+      else ovLine = "📦 بدون سری — از تنظیمات سراسری پیروی می‌کند";
+    }
+  } catch { /* بی‌اهمیت */ }
   return [
     `👑 کانال: ${title}`,
     `🆔 ${chatId}`,
@@ -935,6 +1000,7 @@ async function adminDetailText(env, chatId) {
     `🗣️ صدا: ${voiceLabel(s.voice_id)}`,
     `✂️ خلاصه‌سازی: ${onoff(s.summarize)}`,
     `🎵 موسیقی: ${onoff(s.music)}`,
+    ...(ovLine ? [ovLine] : []),
     "",
     `📊 سقف روزانه: ${limitLabel(s.daily_limit)}`,
     `🔁 مصرف امروز: ${used}${Number(s.daily_limit) ? ` از ${s.daily_limit}` : ""}`,
@@ -1292,6 +1358,27 @@ async function handleCallback(env, cb) {
     return { ok: true, handled: "voice" };
   }
 
+  if (section === "purge") {
+    // 🧹 همه‌ی کانال‌ها را به تنظیمات سراسری برگردان (فقط مالک)
+    if (role !== "owner") {
+      await answer(env, cb.id, "🔒 فقط مدیر ارشد ربات.", true);
+      return { ok: true, handled: "purge_denied" };
+    }
+    let n = 0;
+    try {
+      const r = await env.DB.prepare("DELETE FROM channels WHERE chat_id <> 0").run();
+      n = r && r.meta && r.meta.changes != null ? Number(r.meta.changes) : 0;
+    } catch (e) {
+      console.error("purge:", e);
+      await answer(env, cb.id, "❌ خطا در پاک‌سازی", true);
+      return { ok: true, handled: "purge_error" };
+    }
+    const ns = await getSettings(env, chat);
+    await answer(env, cb.id, `✅ ${n} کانال به تنظیمات سراسری برگشت`);
+    await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
+    return { ok: true, handled: "purge" };
+  }
+
   if (section === "reset") {
     // کانال/گروه به تنظیمات سراسری برمی‌گردد
     await answer(env, cb.id, "↩️ تنظیمات اختصاصی پاک شد — از تنظیمات سراسری پیروی می‌کند");
@@ -1322,6 +1409,70 @@ async function handleCallback(env, cb) {
 }
 
 /** تبدیل آپدیت تلگرام به Job برای سرویس پایتون */
+// ── تشخیص پیام‌های خودِ ربات ───────────────────────────────
+// ربات ادمین کانال است؛ پیامی که خودش می‌فرستد (کپشن «🎙️ صوتی شد» یا
+// متن ویدیو) هم به‌صورت channel_post برمی‌گردد. بدون این چک، ربات
+// پستِ خودش را دوباره «صوتی» می‌کند → ویس تکراری / حلقه‌ی بی‌انتها.
+let BOT_ID = null;
+
+async function isOwnMessage(env, msg) {
+  const from = msg && msg.from;
+  if (!from || from.id == null) return false;
+  if (!BOT_ID && env.TELEGRAM_BOT_TOKEN) {
+    try {
+      const me = await tg(env, "getMe", {});
+      if (me && me.id) BOT_ID = Number(me.id);
+    } catch (e) {
+      console.error("getMe:", e);
+    }
+  }
+  if (BOT_ID && Number(from.id) === BOT_ID) return true;
+  // پشتیبانِ دوم (اگر getMe در دسترس نبود): کپشن‌های خودِ ربات
+  const text = String(bodyOf(msg) || "");
+  return text.startsWith("🎙️ صوتی شد");
+}
+
+// ── کلید یکتای dispatch + ادعای آن ──────────────────────────
+// صف Cloudflare «حداقل-یک-بار» تحویل می‌دهد؛ اگر ack انجام نشود همان
+// پیام دوباره می‌آید و Actions دوبار اجرا می‌شود → «دو ویس تکراری».
+function fnv1a(str) {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < str.length; i++) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function dispatchKey(body) {
+  const b = body || {};
+  const text = String(b.text || "");
+  return `${Number(b.chat?.id) || 0}:${Number(b.message_id) || 0}:${b.edit ? 1 : 0}:${fnv1a(text)}`;
+}
+
+/** اگر این پست قبلاً با موفقیت dispatch شده باشد false برمی‌گرداند */
+async function claimDispatch(env, key) {
+  try {
+    const r = await env.DB.prepare(
+      "INSERT OR IGNORE INTO dispatch_log (msg_key) VALUES (?)"
+    ).bind(key).run();
+    const changes = r && r.meta && r.meta.changes != null ? Number(r.meta.changes) : 1;
+    return changes !== 0;
+  } catch (e) {
+    console.error("claimDispatch:", e);
+    return true; // جدول نیست → مانع نشو (خودِ dispatch مهم‌تر است)
+  }
+}
+
+/** آزاد کردن ادعا وقتی dispatch ناموفق بود تا تلاش بعدی بتواند دوباره بفرستد */
+async function releaseDispatch(env, key) {
+  try {
+    await env.DB.prepare("DELETE FROM dispatch_log WHERE msg_key = ?").bind(key).run();
+  } catch (e) {
+    console.error("releaseDispatch:", e);
+  }
+}
+
 async function enqueuePost(env, post, settings, edit) {
   const text = bodyOf(post);
   const payload = {
@@ -1353,11 +1504,18 @@ async function onWebhook(request, env) {
     return json({ ok: false, error: "bad_json" }, 400);
   }
 
-  // جلوگیری از پردازش تکراری
+  // ── جلوگیری از پردازش تکراری ──────────────────────────────
+  // ❌ باگ قبلی: فقط INSERT می‌شد ولی هرگز بررسی نمی‌شد که آیا این
+  //    آپدیت قبلاً دیده شده؟ تلگرام اگر پاسخ را دیر بگیرد همان آپدیت
+  //    را دوباره می‌فرستد → «دو ویس تکراری»!
   try {
-    await env.DB.prepare("INSERT OR IGNORE INTO updates (update_id) VALUES (?)")
+    const r = await env.DB.prepare("INSERT OR IGNORE INTO updates (update_id) VALUES (?)")
       .bind(update.update_id)
       .run();
+    const changes = r && r.meta && r.meta.changes != null ? Number(r.meta.changes) : 1;
+    if (changes === 0) {
+      return json({ ok: true, skipped: "duplicate_update" });
+    }
   } catch (e) {
     console.error("dedupe:", e);
   }
@@ -1366,6 +1524,13 @@ async function onWebhook(request, env) {
   const isEdit = !!update.edited_channel_post;
 
   if (post) {
+    // ── پیامِ خودِ ربات را دوباره تبدیل نکن ────────────────
+    // ربات در کانال ادمین است و «کپشن خودش» (🎙️ صوتی شد / متن ویدیو)
+    // هم به‌صورت channel_post برمی‌گردد → بدون این چک، حلقه‌ی تکرار می‌شد.
+    if (await isOwnMessage(env, post)) {
+      return json({ ok: true, skipped: "own_message" });
+    }
+
     const settings = await getSettings(env, post.chat);
     const text = bodyOf(post);
 
@@ -1525,6 +1690,11 @@ const MIGRATE_SQL = [
      chat_id INTEGER NOT NULL, day TEXT NOT NULL,
      count INTEGER NOT NULL DEFAULT 0,
      PRIMARY KEY (chat_id, day))`,
+  // جلوگیری از «دوبار فرستادنِ» همان پست به GitHub (صف Cloudflare
+  // حالت at-least-once دارد: اگر ack انجام نشود، پیام دوباره می‌آید)
+  `CREATE TABLE IF NOT EXISTS dispatch_log (
+     msg_key TEXT PRIMARY KEY,
+     at TEXT NOT NULL DEFAULT (datetime('now')))`,
 ];
 
 /**
@@ -1537,31 +1707,51 @@ let schemaCheckedFor = null;
 async function ensureSchema(env) {
   if (!env.DB || schemaCheckedFor === env.DB) return;
 
+  let baseOk = true;
   try {
     await env.DB.prepare("SELECT 1 FROM channels LIMIT 1").first();
-    schemaCheckedFor = env.DB; // جدول‌ها سالم‌اند
-    return;
   } catch {
-    /* جدول نیست → می‌سازیم */
+    baseOk = false; // جدول نیست → می‌سازیم
   }
 
-  console.warn("⚠️ جدول D1 نبود — در حال ساخت خودکار...");
-  for (const sql of MIGRATE_SQL) {
+  if (!baseOk) {
+    console.warn("⚠️ جدول D1 نبود — در حال ساخت خودکار...");
+    for (const sql of MIGRATE_SQL) {
+      try {
+        await env.DB.prepare(sql).run();
+      } catch (e) {
+        console.error("migrate:", e);
+      }
+    }
+    schemaCheckedFor = env.DB;
+
     try {
-      await env.DB.prepare(sql).run();
+      await env.DB.prepare("SELECT 1 FROM channels LIMIT 1").first();
+      console.warn("✅ جدول‌ها ساخته شدند");
     } catch (e) {
-      console.error("migrate:", e);
+      console.error("❌ ساخت جدول ناموفق:", e);
+      schemaCheckedFor = null; // دفعه‌ی بعد دوباره تلاش کن
+      return;
+    }
+  }
+
+  // جدول‌های «جدید» برای دیتابیس‌های قدیمی که قبلاً ساخته شده‌اند
+  for (const t of ["dispatch_log"]) {
+    try {
+      await env.DB.prepare(`SELECT 1 FROM ${t} LIMIT 1`).first();
+    } catch {
+      try {
+        await env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS ${t} (
+             msg_key TEXT PRIMARY KEY,
+             at TEXT NOT NULL DEFAULT (datetime('now')))`
+        ).run();
+      } catch (e) {
+        console.error(`migrate ${t}:`, e);
+      }
     }
   }
   schemaCheckedFor = env.DB;
-
-  try {
-    await env.DB.prepare("SELECT 1 FROM channels LIMIT 1").first();
-    console.warn("✅ جدول‌ها ساخته شدند");
-  } catch (e) {
-    console.error("❌ ساخت جدول ناموفق:", e);
-    schemaCheckedFor = null; // دفعه‌ی بعد دوباره تلاش کن
-  }
 }
 
 async function runMigrate(request, env) {
@@ -1687,6 +1877,20 @@ async function debugInfo(request, env) {
           "SELECT COUNT(*) AS n FROM channels WHERE chat_id <> 0"
         ).first();
         out.channels_registered = c ? c.n : null;
+
+        // ⚠️ کانال‌هایی که سری اختصاصی دارند و پیش‌فرض سراسری را نادیده می‌گیرند
+        try {
+          const ovr = await listOverrides(env, g);
+          out.channel_overrides = ovr.length
+            ? ovr.map((o) => ({
+                chat_id: o.chat_id,
+                title: o.title,
+                keys: o.keys.map((k) => `${k}=${g[k]}`),
+              }))
+            : "✅ هیچ کانالی سری اختصاصی ندارد";
+        } catch (e) {
+          out.channel_overrides = "❌ " + String(e);
+        }
       } catch (e) {
         out.settings_scope = "❌ " + String(e);
       }
@@ -1972,7 +2176,14 @@ export default {
     // ── مسیر اصلی: GitHub repository_dispatch ──
     if (repo) {
       for (const msg of batch.messages) {
+        const key = dispatchKey(msg.body);
         try {
+          // ⛔ جلوگیری از dispatch دوباره (ریشه‌ی «دو ویس تکراری»)
+          if (!(await claimDispatch(env, key))) {
+            console.log("dispatch تکراری نادیده گرفته شد:", key);
+            msg.ack();
+            continue;
+          }
           const res = await fetch(`https://api.github.com/repos/${repo}/dispatches`, {
             method: "POST",
             headers: {
@@ -1992,6 +2203,8 @@ export default {
           msg.ack();
         } catch (err) {
           console.error(`dispatch ناموفق (${msg.attempts}):`, err);
+          // ادعا را آزاد کن تا تلاش بعدی بتواند واقعاً بفرستد
+          await releaseDispatch(env, key);
           if (msg.attempts >= 3) msg.ack();
           else msg.retry();
         }

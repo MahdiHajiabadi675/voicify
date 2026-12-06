@@ -81,15 +81,27 @@ async def to_voice(
     music: Path | None = None,
     width: int = 48000,
 ) -> Path:
-    """تبدیل به ogg/opus با تنظیم بلندی؛ در صورت وجود، موسیقی پس‌زمینه اضافه می‌شود."""
+    """تبدیل به ogg/opus با تنظیم بلندی؛ در صورت وجود، موسیقی پس‌زمینه اضافه می‌شود.
+
+    نکته‌ی مهم درباره‌ی موسیقی:
+      • صدای موسیقی کم (volume=CFG.music_volume) نگه داشته می‌شود.
+      • با `sidechaincompress` موسیقی «خودکار» زیرِ صدای گوینده پایین
+        می‌آید (ducking) تا کلام کاملاً واضح بماند.
+    """
     ensure_ffmpeg()
     dst.parent.mkdir(parents=True, exist_ok=True)
 
     if music and music.exists():
         src_dur = await duration(src)
+        vol = max(0.01, min(float(CFG.music_volume), 1.0))
         filter_complex = (
-            "[1:a]volume=0.10[bg];"
-            "[0:a][bg]amix=inputs=2:duration=first:dropout_transition=2[m];"
+            # موسیقی: کم‌صدا + فیلتر کمکی برای کنار رفتن از دامنه‌ی صدا
+            f"[1:a]volume={vol},aformat=sample_fmts=fltp:channel_layouts=mono[bg];"
+            # صدای گوینده دو شاخه می‌شود: یکی برای پخش، یکی برای «کنترل» کمپرسور
+            "[0:a]asplit=2[voice][sc];"
+            # وقتی گوینده حرف می‌زند، موسیقی کم می‌شود
+            "[bg][sc]sidechaincompress=threshold=0.02:ratio=8:attack=20:release=400[duck];"
+            "[voice][duck]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[m];"
             f"[m]{LOUD}[out]"
         )
         args = [
@@ -98,7 +110,7 @@ async def to_voice(
             "-filter_complex", filter_complex,
             "-map", "[out]",
             "-ar", str(width), "-ac", "1",
-            "-c:a", "libopus", "-b:a", "48k",
+            "-c:a", "libopus", "-b:a", "64k",
         ]
         if src_dur:
             args += ["-t", str(src_dur + 0.5)]

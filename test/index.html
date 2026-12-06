@@ -29,6 +29,7 @@ function fakeDB() {
   const jobs = [];
   const updates = new Set();
   const usage = new Map();
+  const dispatchLog = new Set(); // کلیدهای dispatch انجام‌شده
   const tables = new Set();      // ⚠️ هیچ جدولی از اول وجود ندارد
 
   const DEF = {
@@ -123,7 +124,17 @@ function fakeDB() {
         const mk = s.match(/CREATE TABLE IF NOT EXISTS (\w+)/i);
         if (mk) { tables.add(mk[1].toLowerCase()); return { success: true }; }
         if (/CREATE INDEX IF NOT EXISTS/i.test(s)) return { success: true };
-        if (/INSERT OR IGNORE INTO updates/i.test(s)) { need("updates"); updates.add(params[0]); return { success: true }; }
+        if (/INSERT OR IGNORE INTO updates/i.test(s)) { need("updates");
+          const had = updates.has(params[0]);
+          updates.add(params[0]);
+          return { success: true, meta: { changes: had ? 0 : 1 } }; }
+        if (/INSERT OR IGNORE INTO dispatch_log/i.test(s)) { need("dispatch_log");
+          const had = dispatchLog.has(params[0]);
+          if (!had) dispatchLog.add(params[0]);
+          return { success: true, meta: { changes: had ? 0 : 1 } }; }
+        if (/DELETE FROM dispatch_log/i.test(s)) { need("dispatch_log");
+          const had = dispatchLog.delete(params[0]);
+          return { success: true, meta: { changes: had ? 1 : 0 } }; }
         if (/INSERT INTO channels/i.test(s)) { need("channels");
           const row = { chat_id: params[0], username: params[1], title: params[2], added_by: params[3], ...DEF };
           Object.keys(DEF).forEach((k, i) => row[k] = params[4 + i]);
@@ -138,8 +149,14 @@ function fakeDB() {
           return { success: true };
         }
         if (/DELETE FROM channels/i.test(s)) { need("channels");
-          channels.delete(params[0]);
-          return { success: true }; }
+          let n = 0;
+          if (params.length === 0) {
+            // حذف همه‌ی کانال‌ها به‌جز ردیف سراسری (0)
+            for (const k of [...channels.keys()]) {
+              if (Number(k) !== 0) { channels.delete(k); n++; }
+            }
+          } else if (channels.delete(params[0])) n = 1;
+          return { success: true, meta: { changes: n } }; }
         if (/INSERT INTO jobs/i.test(s)) { need("jobs");
           const [id, chat_id, message_id, status, engine, mode] = params;
           const ex = jobs.find(j => j.id === id);
@@ -159,7 +176,7 @@ function fakeDB() {
     };
     return api;
   }
-  return { prepare, _channels: channels, _jobs: jobs, _tables: tables, _usage: usage };
+  return { prepare, _channels: channels, _jobs: jobs, _tables: tables, _usage: usage, _dispatchLog: dispatchLog, _updates: updates };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -179,6 +196,9 @@ function markdownOk(text, mode) {
 const ADMIN_IDS_FAKE = [111111, 222222];
 
 function tgReply(method, body) {
+  if (method === "getMe") {
+    return { ok: true, result: { id: 777, is_bot: true, username: "voicify_test_bot" } };
+  }
   if (method === "getChatAdministrators") {
     return { ok: true, result: ADMIN_IDS_FAKE.map(id => ({ user: { id, is_bot: false } })) };
   }
@@ -747,6 +767,97 @@ async function run() {
     report("دکمه‌ی enabled", raw.includes("cfg:toggle:enabled"), raw.slice(0, 160));
     report("دکمه‌ی بازگشت به سراسری", raw.includes("cfg:reset"), raw.slice(0, 200));
     report("دکمه‌ی بستن", raw.includes("cfg:close"), raw.slice(0, 200));
+  }
+
+  // ── ۳۱..۳۴ — تکرار، پیام خودِ ربات، dispatch دوباره، سری/پاک‌سازی ──
+
+  // ۳۱ — آپدیت تکراری (تلگرام دوباره می‌فرستد) نباید دوباره صف شود
+  log("h", "31) duplicate update_id must be ignored");
+  { const env = fresh(); resetTraffic();
+    const upd = { update_id: 310, channel_post: { message_id: 310,
+      chat: CHANNEL, from: { id: 222222 }, text: "یک پست آزمایشی برای بررسی تکرار" } };
+    await webhook(upd, env);
+    const first = env.JOBS.sent.length;
+    await webhook({ ...upd }, env);   // همان آپدیت، دوباره
+    report("بار اول صف شد", first === 1, first);
+    report("بار دوم نادیده گرفته شد", env.JOBS.sent.length === 1, env.JOBS.sent.length);
+  }
+
+  // ۳۲ — پیام خودِ ربات (کپشن «🎙️ صوتی شد») نباید دوباره صوتی شود
+  log("h", "32) bot's own message must not be converted again");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 320, channel_post: { message_id: 320,
+      chat: CHANNEL, from: { id: 777, is_bot: true },
+      text: "🎙️ صوتی شد\nhttps://t.me/testchan/99" } }, env);
+    report("کپشن خودِ ربات رد شد", env.JOBS.sent.length === 0, env.JOBS.sent.length);
+    await webhook({ update_id: 321, channel_post: { message_id: 321,
+      chat: CHANNEL, from: { id: 222222 }, text: "پست عادی کاربر" } }, env);
+    report("پست عادی همچنان صف می‌شود", env.JOBS.sent.length === 1, env.JOBS.sent.length);
+  }
+
+  // ۳۳ — صف دوباره همان پیام را نباید دوباره به GitHub بفرستد
+  log("h", "33) queue redelivery must dispatch GitHub only once");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 330, channel_post: { message_id: 330,
+      chat: CHANNEL, from: { id: 222222 }, text: "پست برای صف" } }, env);
+    const mk = () => env.JOBS.sent.map(m => ({
+      body: m, attempts: 1, ack() {}, retry() { this.retried = true; },
+    }));
+    await worker.queue({ messages: mk(), ackAll() {} }, env);
+    const after1 = ghCalls.length;
+    await worker.queue({ messages: mk(), ackAll() {} }, env); // تحویل مجدد
+    report("dispatch اول رفت", after1 === 1, after1);
+    report("dispatch دوم رد شد", ghCalls.length === 1, ghCalls.length);
+  }
+
+  // ۳۴ — هشدار «سری اختصاصی» در پنل سراسری + دکمهٔ بازگرداندن همه
+  log("h", "34) global panel shows channel overrides + purge button");
+  { const env = fresh(); resetTraffic();
+    // سری کانال (صدا را فقط برای همین کانال عوض کن)
+    await webhook({ update_id: 340, callback_query: { id: "cb340",
+      from: { id: 222222 }, data: "cfg:voice:fa-farid",
+      message: { message_id: 340, chat: CHANNEL, text: "panel" } } }, env);
+    report("سری کانال ثبت شد", env.DB._channels.has(CHANNEL.id),
+      JSON.stringify([...env.DB._channels.keys()]));
+
+    resetTraffic();
+    await webhook({ update_id: 341, message: { message_id: 341,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/settings" } }, env);
+    const t = latestText() || "";
+    report("هشدار سری در پنل سراسری", t.includes("تنظیم اختصاصی"), t.slice(0, 300));
+    report("نام کانال در هشدار", t.includes("کانال تست"), t.slice(0, 300));
+    const kb = tgCalls.filter(c => c.body.reply_markup).pop();
+    report("دکمهٔ بازگرداندن همه",
+      kb && JSON.stringify(kb.body.reply_markup).includes("cfg:purge"), "no purge btn");
+
+    // غیرمجاز نمی‌تواند purge کند
+    resetTraffic();
+    await webhook({ update_id: 342, callback_query: { id: "cb342",
+      from: { id: 999 }, data: "cfg:purge",
+      message: { message_id: 342, chat: privateOf(OWNER), text: "panel" } } }, env);
+    report("غیرمجاز رد شد", env.DB._channels.has(CHANNEL.id),
+      JSON.stringify([...env.DB._channels.keys()]));
+
+    // مالک همه را به سراسری برمی‌گرداند
+    resetTraffic();
+    await webhook({ update_id: 343, callback_query: { id: "cb343",
+      from: { id: OWNER }, data: "cfg:purge",
+      message: { message_id: 343, chat: privateOf(OWNER), text: "panel" } } }, env);
+    report("سری کانال پاک شد", !env.DB._channels.has(CHANNEL.id),
+      JSON.stringify([...env.DB._channels.keys()]));
+    const ans = tgCalls.filter(c => c.method === "answerCallbackQuery")
+      .map(c => c.body.text).filter(Boolean).pop() || "";
+    report("پیام تأیید داده شد", ans.includes("برگشت"), ans.slice(0, 120));
+    // حالا پست کانال باید از تنظیمات سراسری ارث ببرد
+    resetTraffic();
+    await webhook({ update_id: 344, callback_query: { id: "cb344",
+      from: { id: OWNER }, data: "cfg:voice:fa-dilara",
+      message: { message_id: 344, chat: privateOf(OWNER), text: "panel" } } }, env);
+    await webhook({ update_id: 345, channel_post: { message_id: 345,
+      chat: CHANNEL, from: { id: 222222 }, text: "پست بعد از پاک‌سازی" } }, env);
+    const m = env.JOBS.sent[0];
+    report("پست از سراسری خواند (fa-dilara)",
+      m && m.settings.voice_id === "fa-dilara", JSON.stringify(m && m.settings.voice_id));
   }
 
   log("h", `traffic: telegram=${tgCalls.length} github=${ghCalls.length}`);

@@ -51,6 +51,17 @@ def _tg() -> Telegram:
     return TG
 
 
+async def _notify_owner(text: str) -> None:
+    """فرستادن خطا به مالک ربات — تا لازم نباشد دنبال لاگ Actions بگردید."""
+    try:
+        ids = sorted(int(i) for i in CFG.admin_ids)
+        if not ids:
+            return
+        await _tg().send_message(ids[0], text)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] اطلاع‌رسانی به مالک ناموفق: {exc}")
+
+
 def _onoff(value: str) -> int | None:
     v = value.strip().lower()
     if v in {"on", "1", "yes", "روشن", "فعال"}:
@@ -200,6 +211,7 @@ async def handle_post(payload: dict[str, Any]) -> None:
     try:
         # ── خلاصه‌سازی اختیاری → هدف: «یک» ویس، نه چند ویس کوتاه ──
         # فقط وقتی معنا دارد که متن از سقف یک قطعه بزرگ‌تر باشد.
+        summarized = False
         if settings.get("summarize") and len(prepared.text) > limit:
             summary = await llm.maybe_summarize(prepared.text, prepared.lang)
             if not summary:
@@ -211,6 +223,7 @@ async def handle_post(payload: dict[str, Any]) -> None:
                 print(f"[llm] چکیده‌ی محلی ساخته شد ({len(summary)} نویسه)")
             if summary:
                 prepared = textprep.Prepared(text=summary, lang=prepared.lang)
+                summarized = True
 
         # ── تقسیم پست بلند (فقط اگر از سقف گذشته باشد) ──
         chunks = textprep.split_long(prepared.text, limit)
@@ -242,6 +255,8 @@ async def handle_post(payload: dict[str, Any]) -> None:
             )
 
             part = f" ({i}/{len(chunks)})" if len(chunks) > 1 else ""
+            if summarized:
+                part += " ✂️"
 
             if mode in ("voice", "both"):
                 caption = f"🎙️ صوتی شد{part}"
@@ -325,6 +340,13 @@ async def handle_post(payload: dict[str, Any]) -> None:
             }
         )
         print(f"[post] ❌ شکست کانال {chat_id} پست {message_id}: {exc}")
+        # به مالک اطلاع بده تا لازم نباشد دنبال خطا در Actions بگردد
+        # (مخصوصاً برای حالت ویدیو که اگر رندر شکست بخورد، چیزی ارسال نمی‌شود)
+        await _notify_owner(
+            f"❌ تبدیل پست ناموفق شد\n"
+            f"کانال: {chat_id} · پست: {message_id} · حالت: {mode}\n"
+            f"خطا: {str(exc)[:300]}"
+        )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 

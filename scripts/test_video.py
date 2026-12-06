@@ -1,0 +1,118 @@
+"""تست واقعی مسیر «ویدیو»: edge-tts + ffmpeg (بدون مocks برای موتور صدا/ویدیو).
+
+هدف: بفهمیم چرا حالت video در Actions خروجی نمی‌دهد.
+Fake فقط برای تلگرام است (اسکریپت‌ها به شبکه‌ی تلگرام دسترسی ندارند).
+"""
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+
+sys.stdout.reconfigure(encoding="utf-8")
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "service"))
+
+from app import handlers, media, store  # noqa: E402
+from app.config import CFG  # noqa: E402
+
+FAILS: list[str] = []
+
+
+def check(name: str, cond: bool, detail: object = "") -> None:
+    if cond:
+        print(f"  ✅ {name}")
+    else:
+        print(f"  ❌ {name} → {detail}")
+        FAILS.append(name)
+
+
+class FakeTG:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, dict]] = []
+
+    async def send_voice(self, chat_id, path, caption=None, reply_to=None, **kw):
+        p = Path(path)
+        self.sent.append(("voice", {"chat": chat_id, "size": p.stat().st_size if p.exists() else 0,
+                                     "caption": caption}))
+        return {"message_id": 900 + len(self.sent)}
+
+    async def send_video(self, chat_id, path, caption=None, reply_to=None, **kw):
+        p = Path(path)
+        self.sent.append(("video", {"chat": chat_id, "size": p.stat().st_size if p.exists() else 0,
+                                    "caption": (caption or "")[:60]}))
+        if not p.exists() or p.stat().st_size == 0:
+            raise RuntimeError(f"ویدیوی خالی/ناپدید: {path}")
+        return {"message_id": 1900 + len(self.sent)}
+
+    async def send_message(self, chat_id, text, **kw):
+        self.sent.append(("text", {"text": str(text)[:80]}))
+        return {"message_id": 2900 + len(self.sent)}
+
+    async def edit_message_text(self, *a, **kw):
+        return {"message_id": 1}
+
+    async def delete_message(self, *a, **kw):
+        return True
+
+
+async def run_post(mode: str, text: str, music: int = 0) -> list[tuple[str, dict]]:
+    tg = FakeTG()
+    handlers.TG = tg
+    handlers.store.get_settings = None  # نباید استفاده شود (settings در payload است)
+    payload = {
+        "chat": {"id": -1001234, "type": "channel", "title": "کانال آزمایشی"},
+        "message_id": 77,
+        "text": text,
+        "settings": {
+            "chat_id": -1001234, "mode": mode, "voice_id": "auto",
+            "summarize": 0, "music": music, "edit_updates": 1,
+            "daily_limit": 0, "translate": 0, "enabled": 1,
+        },
+    }
+
+    async def fake_settings(*a, **kw):  # نباید صدا زده شود
+        raise AssertionError("settings باید از payload بیاید")
+
+    store.get_settings = fake_settings
+    await handlers.handle_post(payload)
+    return tg.sent
+
+
+async def main() -> None:
+    ensure_dirs()
+    text = "این یک جمله آزمایشی است برای بررسی مسیر ویدیو. " * 4  # ~۲۲۰ نویسه
+
+    print("1) حالت video")
+    sent = await run_post("video", text)
+    kinds = [k for k, _ in sent]
+    check("دقیقاً یک ویدیو فرستاده شد", kinds.count("video") == 1, kinds)
+    check("ویسی فرستاده نشده", "voice" not in kinds, kinds)
+    if sent:
+        print(f"     جزئیات: {sent}")
+
+    print("2) حالت both")
+    sent = await run_post("both", text)
+    kinds = [k for k, _ in sent]
+    check("هم ویس هم ویدیو", kinds.count("voice") == 1 and kinds.count("video") == 1, kinds)
+
+    print("3) حالت voice با موزیک (assets/music خالی است؟)")
+    music_dir = CFG.music_dir
+    files = list(music_dir.glob("*")) if music_dir.exists() else []
+    print(f"     music_dir={music_dir} → {len(files)} فایل")
+    sent = await run_post("voice", text, music=1)
+    kinds = [k for k, _ in sent]
+    check("ویس فرستاده شد", kinds.count("voice") == 1, kinds)
+
+    print(f"\nنتیجه: {'همه پاس ✅' if not FAILS else f'{len(FAILS)} خطا ❌'}")
+    if FAILS:
+        sys.exit(1)
+
+
+def ensure_dirs() -> None:
+    from app.config import ensure_dirs as _e
+
+    _e()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

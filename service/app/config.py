@@ -47,6 +47,8 @@ class Config:
     # سقف طولِ هر قطعه در حالت «صدا»: یک ویس می‌تواند بلند باشد
     # (پیش‌فرض ۴۰۰۰ یعنی پست ۸۰۰۰ نویسه‌ای به‌جای ۶ ویس، ۲ ویس می‌شود)
     voice_max_chars: int = 4000
+    # بلندی موسیقی پس‌زمینه (کم نگه داشته می‌شود تا کلام واضح بماند)
+    music_volume: float = 0.14
     gemini_api_key: str = ""
     gtts_enabled: bool = True
     piper_bin: str = ""
@@ -104,6 +106,7 @@ _config = Config(
     music_dir=_path(os.getenv("MUSIC_DIR"), "./assets/music"),
     max_chars=int(os.getenv("MAX_CHARS", "1400")),
     voice_max_chars=int(os.getenv("VOICE_MAX_CHARS", "4000")),
+    music_volume=float(os.getenv("MUSIC_VOLUME", "0.14")),
     gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
     gtts_enabled=_bool(os.getenv("GTTS_ENABLED"), True),
     piper_bin=os.getenv("PIPER_BIN", "").strip(),

@@ -52,6 +52,19 @@ jobs:
         # روی ایمیج‌های ubuntu معمولاً نصب است؛ فقط در صورت نبود نصب می‌شود
         run: which ffmpeg || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg)
 
+      - name: Font (Vazirmatn)
+        # فونت فارسی در .gitignore هست (⚠️ وگرنه متن ویدیو روی Actions «مربع» می‌شد)
+        uses: actions/cache@v4
+        with:
+          path: assets/fonts
+          key: vazirmatn-v33
+
+      - name: Get font
+        run: |
+          if [ ! -f assets/fonts/Vazirmatn-Bold.ttf ]; then
+            python scripts/get_font.py
+          fi
+
       - name: Dependencies
         run: pip install --upgrade pip && pip install -r service/requirements.txt
 
