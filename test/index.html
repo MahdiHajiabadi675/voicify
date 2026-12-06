@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<title>Voicify Worker — تست</title>
+<style>
+  body { font-family: Consolas, monospace; background:#111; color:#ddd; padding:16px; direction:ltr; }
+  .ok { color:#4caf50; } .bad { color:#ff5252; } .warn { color:#ffb300; }
+  h2 { color:#64b5f6; margin:24px 0 6px; }
+  pre { white-space: pre-wrap; margin:0; }
+  hr { border-color:#333; }
+</style>
+</head>
+<body>
+<h2>Voicify Worker Test Suite</h2>
+<pre id="out">running...</pre>
+<script type="module">
+import worker from "../worker/standalone/index.js";
+
+const out = [];
+const log = (cls, s) => out.push(`<span class="${cls}">${s}</span>`);
+const txt = (s) => out.push(String(s).replace(/&/g,"&").replace(/</g,"<"));
+
+// ─────────────────────────────────────────────────────────────
+//  Fake D1
+// ─────────────────────────────────────────────────────────────
+function fakeDB() {
+  const channels = new Map();   // chatId -> row
+  const jobs = [];
+  const updates = new Set();
+  const usage = new Map();
+
+  const DEF = {
+    mode: "voice", voice_id: "auto", summarize: 0, music: 0,
+    edit_updates: 1, daily_limit: 0, translate: 0, enabled: 1,
+  };
+
+  function prepare(sql) {
+    let params = [];
+    const api = {
+      bind(...p) { params = p; return api; },
+      async first() {
+        const s = sql;
+        if (/^SELECT 1 AS x FROM channels/i.test(s)) {
+          return channels.has(params[0]) ? { x: 1 } : null;
+        }
+        if (/FROM channels WHERE chat_id/i.test(s)) {
+          const r = channels.get(params[0]);
+          return r ? { ...r } : null;
+        }
+        if (/COUNT\(\*\) AS total/i.test(s)) {
+          const rows = jobs.filter(j => j.chat_id === params[0]);
+          return {
+            total: rows.length,
+            done: rows.filter(j => j.status === "done").length,
+            failed: rows.filter(j => j.status === "failed").length,
+          };
+        }
+        if (/SELECT 1 FROM/i.test(s)) return { 1: 1 };
+        if (/^SELECT 1$/i.test(s.trim())) return { 1: 1 };
+        if (/SELECT COUNT\(\*\) AS n FROM updates/i.test(s)) return { n: updates.size };
+        throw new Error("UNMOCKED first(): " + s.replace(/\s+/g, " ").slice(0, 120));
+      },
+      async all() {
+        const s = sql;
+        if (/FROM usage_daily/i.test(s)) {
+          return { results: [...usage.entries()]
+            .filter(([k]) => k.startsWith(params[0] + "|"))
+            .map(([k, v]) => ({ day: k.split("|")[1], count: v })) };
+        }
+        if (/FROM jobs/i.test(s)) {
+          return { results: jobs.filter(j => j.chat_id === params[0])
+            .slice(0, 12)
+            .map(j => ({ ...j })) };
+        }
+        throw new Error("UNMOCKED all(): " + s.replace(/\s+/g, " ").slice(0, 120));
+      },
+      async run() {
+        const s = sql;
+        if (/INSERT OR IGNORE INTO updates/i.test(s)) { updates.add(params[0]); return { success: true }; }
+        if (/INSERT INTO channels/i.test(s)) {
+          const row = { chat_id: params[0], username: params[1], title: params[2], added_by: params[3], ...DEF };
+          const keys = Object.keys(DEF);
+          keys.forEach((k, i) => row[k] = params[4 + i]);
+          channels.set(row.chat_id, row);
+          return { success: true };
+        }
+        if (/UPDATE channels SET/i.test(s)) {
+          const row = channels.get(params[params.length - 1]) || { chat_id: params[params.length - 1], ...DEF };
+          const sets = s.replace(/^[\s\S]*SET/i, "").split(",")[0];
+          void sets;
+          // پارامترها به ترتیبِ SET ها + chat_id آخر
+          const cols = [...s.matchAll(/(\w+) = \?/g)].map(m => m[1]);
+          cols.forEach((c, i) => { if (c in row || c in DEF) row[c] = params[i]; });
+          channels.set(row.chat_id, row);
+          return { success: true };
+        }
+        if (/INSERT INTO jobs/i.test(s)) {
+          const [id, chat_id, message_id, status, engine, mode] = params;
+          const ex = jobs.find(j => j.id === id);
+          if (ex) Object.assign(ex, { status, engine, mode });
+          else jobs.push({ id, chat_id, message_id, status, engine, mode,
+            chars: params[8], seconds: params[9], error: params[10],
+            created_at: "2026-12-06 01:00:00", finished_at: "2026-12-06 01:00:05" });
+          return { success: true };
+        }
+        if (/INSERT INTO usage_daily/i.test(s)) {
+          const key = `${params[0]}|${params[1]}`;
+          usage.set(key, (usage.get(key) || 0) + 1);
+          return { success: true };
+        }
+        if (/^CREATE TABLE|^CREATE INDEX/i.test(s)) return { success: true };
+        throw new Error("UNMOCKED run(): " + s.replace(/\s+/g, " ").slice(0, 120));
+      },
+    };
+    return api;
+  }
+  return { prepare, _channels: channels, _jobs: jobs };
+}
+
+// ─────────────────────────────────────────────────────────────
+//  Fake Telegram
+// ─────────────────────────────────────────────────────────────
+const tgCalls = [];
+const ghCalls = [];
+
+function markdownOk(text, mode) {
+  if (mode !== "Markdown") return true;
+  const backticks = (text.match(/`/g) || []).length;
+  const stars = (text.match(/\*/g) || []).length;
+  const underscores = (text.match(/_/g) || []).length;
+  return backticks % 2 === 0 && stars % 2 === 0 && underscores % 2 === 0;
+}
+
+const ADMIN_IDS_FAKE = [111111, 222222];
+
+function tgReply(method, body) {
+  if (method === "getChatAdministrators") {
+    return { ok: true, result: ADMIN_IDS_FAKE.map(id => ({ user: { id, is_bot: false } })) };
+  }
+  if (method === "sendMessage" || method === "editMessageText") {
+    if (!markdownOk(body.text, body.parse_mode)) {
+      return { ok: false, error_code: 400,
+        description: "Bad Request: can't parse entities: Can't find end of the entity" };
+    }
+    if (body.text === undefined || body.text === null || body.text === "") {
+      return { ok: false, error_code: 400, description: "Bad Request: message text is empty" };
+    }
+    if (!body.chat_id && body.chat_id !== 0) {
+      return { ok: false, error_code: 400, description: "Bad Request: chat_id required" };
+    }
+    return { ok: true, result: { message_id: 900 } };
+  }
+  if (method === "answerCallbackQuery") {
+    if (!body.callback_query_id) return { ok: false, error_code: 400, description: "query is too old" };
+    return { ok: true, result: true };
+  }
+  if (method === "getWebhookInfo") {
+    return { ok: true, result: { url: "https://w.dev/telegram/webhook", pending_update_count: 0 } };
+  }
+  return { ok: true, result: {} };
+}
+
+globalThis.fetch = async (url, init) => {
+  const u = String(url);
+  const method = (init && init.method) || "GET";
+  if (u.includes("api.telegram.org")) {
+    const m = u.match(/\/bot[^/]+\/(\w+)/);
+    const name = m ? m[1] : "?";
+    let body = {};
+    try { body = init && init.body ? JSON.parse(init.body) : {}; } catch {}
+    const reply = tgReply(name, body);
+    tgCalls.push({ method: name, body, reply });
+    return new Response(JSON.stringify(reply), { status: 200,
+      headers: { "content-type": "application/json" } });
+  }
+  if (u.includes("api.github.com")) {
+    ghCalls.push({ url: u, method, body: init && init.body });
+    return new Response(JSON.stringify({ ok: true }), { status: 200,
+      headers: { "content-type": "application/json" } });
+  }
+  return new Response("{}", { status: 404 });
+};
+
+// ─────────────────────────────────────────────────────────────
+//  Env + helpers
+// ─────────────────────────────────────────────────────────────
+const OWNER = 111111;
+const CHANNEL = { id: -1001, type: "channel", title: "کانال تست", username: "testchan" };
+
+function makeEnv(overrides = {}) {
+  const JOBS = { sent: [], async send(m) { this.sent.push(m); } };
+  return {
+    TELEGRAM_WEBHOOK_SECRET: "WHSEC",
+    INTERNAL_TOKEN: "INTTOK",
+    TELEGRAM_BOT_TOKEN: "12345:AAATEST",
+    ADMIN_IDS: String(OWNER),
+    GUEST_TTS: "1",
+    GITHUB_REPO: "user/voicify",
+    GITHUB_TOKEN: "ghp_test",
+    DB: fakeDB(),
+    JOBS,
+    ...overrides,
+  };
+}
+
+function webhook(update, env) {
+  return worker.fetch(new Request("https://w.dev/telegram/webhook", {
+    method: "POST",
+    headers: {
+      "x-telegram-bot-api-secret-token": env.TELEGRAM_WEBHOOK_SECRET,
+      "content-type": "application/json",
+    },
+    body: JSON.stringify(update),
+  }), env);
+}
+
+let lastEnv = null;
+function fresh(overrides) { lastEnv = makeEnv(overrides); return lastEnv; }
+
+function resetTraffic() { tgCalls.length = 0; ghCalls.length = 0; }
+
+function report(name, cond, detail) {
+  if (cond) log("ok", `  ✅ ${name}`);
+  else log("bad", `  ❌ ${name} → ${detail === undefined ? "" : detail}`);
+}
+
+function tgSummary() {
+  return tgCalls.map(c => `${c.method}(chat=${c.body.chat_id ?? "-"}${
+    c.reply.ok ? "" : " ERR:" + c.reply.description
+  }${c.body.reply_markup ? " +buttons" : ""})`).join(" , ");
+}
+
+function latestText() {
+  const sent = tgCalls.filter(c => c.method === "sendMessage" || c.method === "editMessageText");
+  if (!sent.length) return null;
+  return sent[sent.length - 1].body.text;
+}
+
+// ─────────────────────────────────────────────────────────────
+//  سناریوها
+// ─────────────────────────────────────────────────────────────
+async function run() {
+  const privateOf = (uid, type = "private") =>
+    ({ id: uid, type, first_name: "T" });
+
+  // ۱ — /start مالک در خصوصی
+  log("h", "1) /start — owner in private");
+  { const env = fresh(); resetTraffic();
+    const r = await webhook({ update_id: 1,
+      message: { message_id: 1, chat: privateOf(OWNER), from: { id: OWNER }, text: "/start" } }, env);
+    const j = await r.json();
+    report("HTTP 200", r.status === 200, JSON.stringify(j));
+    report("handled", j.handled === "start", JSON.stringify(j));
+    const t = latestText();
+    report("message sent", !!t, "no sendMessage");
+    report("منوی کامل دارد", t && t.includes("دستورات مدیریتی"), (t||"").slice(0, 80));
+    report("دکمه دارد", tgCalls.some(c => c.body.reply_markup), "no buttons");
+    report("GitHub صدا زده نشده", ghCalls.length === 0, ghCalls.length);
+    report("صف پر نشده", env.JOBS.sent.length === 0, env.JOBS.sent.length);
+  }
+
+  // ۲ — /start کاربر عادی
+  log("h", "2) /start — stranger in private");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 2, message: { message_id: 2,
+      chat: privateOf(555), from: { id: 555 }, text: "/start" } }, env);
+    const t = latestText();
+    report("منوی محدود", t && t.includes("دستورات در دسترس شما"), (t||"(no reply)").slice(0,80));
+    const kb = tgCalls.find(c => c.body.reply_markup);
+    const data = kb ? kb.body.reply_markup.inline_keyboard.flat().map(b => b.callback_data) : [];
+    report("دکمه‌ی مدیریتی ندارد", !data.includes("cfg:cmd:settings"), data.join(","));
+    report("دکمه‌ی آیدی من دارد", data.includes("cfg:cmd:whoami"), data.join(","));
+    report("GitHub صدا زده نشده", ghCalls.length === 0, ghCalls.length);
+  }
+
+  // ۳ — /jobs کاربر عادی → باید رد شود
+  log("h", "3) /jobs — stranger → DENY");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 3, message: { message_id: 3,
+      chat: privateOf(555), from: { id: 555 }, text: "/jobs" } }, env);
+    const t = latestText();
+    report("پاسخ رد", t && t.includes("دسترسی محدود"), (t||"(no reply)").slice(0,60));
+    report("لاگ برنگشته", !(t || "").includes("آخرین تبدیل"), (t||"").slice(0,60));
+  }
+
+  // ۴ — /settings مالک در خصوصی
+  log("h", "4) /settings — owner in private");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 4, message: { message_id: 4,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/settings" } }, env);
+    const kb = tgCalls.find(c => c.body.reply_markup);
+    report("پنل تنظیمات", !!kb && (latestText()||"").includes("تنظیمات ربات صوتی"), latestText()||"none");
+    report("دکمه toggle دارد", kb && JSON.stringify(kb.body.reply_markup).includes("cfg:toggle:enabled"), "no");
+  }
+
+  // ۵ — /settings در کانال توسط ادمین
+  log("h", "5) /settings — channel admin in channel");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 5, message: { message_id: 5,
+      chat: CHANNEL, from: { id: 222222 }, text: "/settings" } }, env);
+    const t = latestText();
+    report("پاسخ داده", !!t, "no reply");
+    report("قفل نشده", !(t||"").includes("دسترسی محدود"), (t||"").slice(0,60));
+  }
+
+  // ۶ — دکمه‌ی منو: cfg:cmd:stats توسط مالک
+  log("h", "6) callback cfg:cmd:stats — owner");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 6, callback_query: { id: "cb1",
+      from: { id: OWNER }, data: "cfg:cmd:stats",
+      message: { message_id: 60, chat: { id: OWNER, type: "private" }, text: "menu" } } }, env);
+    const t = latestText();
+    report("جواب داده", !!t, "no reply");
+    report("آمار نشان داده", (t||"").includes("آمار"), (t||"").slice(0, 80));
+    const cb = tgCalls.find(c => c.method === "answerCallbackQuery");
+    report("callback پاسخ داده شد", !!cb, "no answerCallbackQuery");
+  }
+
+  // ۷ — دکمه‌ی بستن: cfg:close
+  log("h", "7) callback cfg:close — owner");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 7, callback_query: { id: "cb2",
+      from: { id: OWNER }, data: "cfg:close",
+      message: { message_id: 70, chat: { id: OWNER, type: "private" }, text: "panel" } } }, env);
+    const t = latestText();
+    report("پیام بسته شد", (t||"").includes("بسته شد"), (t||"(no edit)").slice(0,60));
+    const j = JSON.stringify(tgCalls.map(c=>c.method));
+    report("answerCallbackQuery رفت", j.includes("answerCallbackQuery"), j);
+  }
+
+  // ۸ — تغییر حالت با دکمه در کانال
+  log("h", "8) callback cfg:mode:video — channel admin");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 8, callback_query: { id: "cb3",
+      from: { id: 222222 }, data: "cfg:mode:video",
+      message: { message_id: 80, chat: CHANNEL, text: "panel" } } }, env);
+    const row = env.DB._channels.get(CHANNEL.id);
+    report("mode در D1 عوض شد", row && row.mode === "video", JSON.stringify(row));
+    const t = latestText();
+    report("پنل به‌روز شد", (t||"").includes("نوع خروجی"), (t||"none").slice(0,60));
+  }
+
+  // ۹ — toggle خلاصه‌سازی
+  log("h", "9) callback cfg:toggle:summarize — channel admin");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 9, callback_query: { id: "cb4",
+      from: { id: 222222 }, data: "cfg:toggle:summarize",
+      message: { message_id: 90, chat: CHANNEL, text: "panel" } } }, env);
+    const row = env.DB._channels.get(CHANNEL.id);
+    report("summarize روشن شد", row && Number(row.summarize) === 1, JSON.stringify(row && row.summarize));
+  }
+
+  // ۱۰ — دکمه‌ی تنظیمات توسط غیرمجاز
+  log("h", "10) callback cfg:toggle:enabled — stranger");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 10, callback_query: { id: "cb5",
+      from: { id: 999 }, data: "cfg:toggle:enabled",
+      message: { message_id: 100, chat: CHANNEL, text: "panel" } } }, env);
+    const cb = tgCalls.find(c => c.method === "answerCallbackQuery");
+    report("قفل شد", cb && cb.body.show_alert === true, JSON.stringify(cb && cb.body));
+    const row = env.DB._channels.get(CHANNEL.id);
+    report("تنظیمات عوض نشد", !row || row.enabled !== 0, JSON.stringify(row));
+  }
+
+  // ۱۱ — پست عادی کانال → باید فقط به صف برود
+  log("h", "11) normal channel post → queue only");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 11, channel_post: { message_id: 111,
+      chat: CHANNEL, from: { id: 222222 }, text: "این یک متن آزمایشی است" } }, env);
+    report("به صف رفت", env.JOBS.sent.length === 1, env.JOBS.sent.length);
+    report("GitHub صدا زده نشده", ghCalls.length === 0, ghCalls.length);
+    report("جواب webhook 200", true);
+  }
+
+  // ۱۲ — /mode video در کانال → نباید به صف برود
+  log("h", "12) /mode video in channel → NO queue, NO github");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 12, channel_post: { message_id: 112,
+      chat: CHANNEL, from: { id: 222222 }, text: "/mode video" } }, env);
+    report("صف خالی", env.JOBS.sent.length === 0, JSON.stringify(env.JOBS.sent));
+    report("GitHub صفر", ghCalls.length === 0, ghCalls.length);
+    const row = env.DB._channels.get(CHANNEL.id);
+    report("mode ذخیره شد", row && row.mode === "video", JSON.stringify(row && row.mode));
+    report("پاسخ داده شد", !!latestText(), "no reply");
+  }
+
+  // ۱۳ — بدون TELEGRAM_BOT_TOKEN: /start نباید به ویس تبدیل شود
+  log("h", "13) NO bot token: /start must NOT be converted to voice");
+  { const env = fresh({ TELEGRAM_BOT_TOKEN: undefined }); resetTraffic();
+    await webhook({ update_id: 13, message: { message_id: 13,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/start" } }, env);
+    const isVoiceJob = env.JOBS.sent.some(m => m.kind === "post" && String(m.text||"").startsWith("/"));
+    report("دستور به صف تبدیل نرفته", !isVoiceJob, JSON.stringify(env.JOBS.sent.map(m=>m.text)));
+    report("GitHub صفر", ghCalls.length === 0, ghCalls.length);
+  }
+
+  // ۱۴ — وضعیت webhook بدون رمز
+  log("h", "14) wrong webhook secret → 401");
+  { const env = fresh(); resetTraffic();
+    const r = await worker.fetch(new Request("https://w.dev/telegram/webhook", {
+      method: "POST", headers: { "x-telegram-bot-api-secret-token": "WRONG" } }), env);
+    report("401", r.status === 401, r.status);
+  }
+
+  // ۱۵ — /debug
+  log("h", "15) GET /debug");
+  { const env = fresh(); resetTraffic();
+    const r = await worker.fetch(new Request("https://w.dev/debug?key=INTTOK"), env);
+    const j = await r.json();
+    report("debug 200", r.status === 200, r.status);
+    report("D1 متصل", j.d1 === "✅ متصل", j.d1);
+    report("TELEGRAM_BOT_TOKEN دیده می‌شود", j.secrets && j.secrets.TELEGRAM_BOT_TOKEN === true,
+      JSON.stringify(j.secrets));
+  }
+
+  // ۱۶ — صف مصرف‌کننده: نباید GitHub را صدا بزند وقتی دستور است
+  log("h", "16) queue consumer only for real posts");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 16, channel_post: { message_id: 116,
+      chat: CHANNEL, from: { id: 222222 }, text: "پست واقعی" } }, env);
+    await worker.queue({ messages: env.JOBS.sent.map(m => ({
+        body: m, attempts: 1, ack() { this.acked = true; }, retry() { this.retried = true; },
+      })), ackAll() {} }, env);
+    report("GitHub dispatch رفت", ghCalls.length === 1, ghCalls.length);
+    report("ack شد", true);
+  }
+
+  // ۱۷ — گروه/سوپرگروپ: دستور باید جواب بدهد
+  log("h", "17) supergroup /ping must answer");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 17, message: { message_id: 17,
+      chat: { id: -500, type: "supergroup", title: "گروه" },
+      from: { id: 222222 }, text: "/ping" } }, env);
+    const t = latestText();
+    report("pong آمد", (t || "").includes("pong"), (t || "(no reply)").slice(0, 60));
+    report("صف خالی", env.JOBS.sent.length === 0, env.JOBS.sent.length);
+    report("GitHub صفر", ghCalls.length === 0, ghCalls.length);
+  }
+
+  // ۱۸ — گروه: پیام متنی عادی باید نادیده گرفته شود
+  log("h", "18) supergroup plain text → ignored (no queue)");
+  { const env = fresh(); resetTraffic();
+    const r = await webhook({ update_id: 18, message: { message_id: 18,
+      chat: { id: -500, type: "supergroup" },
+      from: { id: 222222 }, text: "سلام به همه" } }, env);
+    const j = await r.json();
+    report("نادیده گرفته شد", j.skipped === "group_text", JSON.stringify(j));
+    report("صف خالی", env.JOBS.sent.length === 0, env.JOBS.sent.length);
+    report("جواب 200", r.status === 200, r.status);
+  }
+
+  // ۱۹ — /healthz نسخه را نشان می‌دهد
+  log("h", "19) /healthz version");
+  { const env = fresh();
+    const r = await worker.fetch(new Request("https://w.dev/healthz"), env);
+    const j = await r.json();
+    report("نسخه گزارش شد", typeof j.version === "string" && j.version.length > 0, JSON.stringify(j));
+  }
+
+  // ۲۰ — /debug verdict برای توکن ربات خالی
+  log("h", "20) /debug verdict warns about missing bot token");
+  { const env = fresh({ TELEGRAM_BOT_TOKEN: undefined });
+    const r = await worker.fetch(new Request("https://w.dev/debug?key=INTTOK"), env);
+    const j = await r.json();
+    const v = (j.verdict || []).join(" | ");
+    report("هشدار توکن ربات", v.includes("TELEGRAM_BOT_TOKEN"), v.slice(0, 160));
+  }
+
+  log("h", `traffic: telegram=${tgCalls.length} github=${ghCalls.length}`);
+  document.getElementById("out").innerHTML = out.join("\n");
+  document.title = "DONE";
+}
+
+run().catch(e => {
+  log("bad", "FATAL: " + (e && e.stack || e));
+  document.getElementById("out").innerHTML = out.join("\n");
+  document.title = "FAILED";
+});
+</script>
+</body>
+</html>

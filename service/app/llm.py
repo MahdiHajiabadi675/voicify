@@ -1,7 +1,8 @@
 """خلاصه‌سازی اختیاری متن‌های بلند — با Gemini (تیر رایگان).
 
-اگر GEMINI_API_KEY خالی باشد یا متن کوتاه باشد، هیچ کاری نمی‌کند
-و متن اصلی همان‌طور به TTS می‌رود.
+اگر GEMINI_API_KEY خالی باشد یا متن کوتاه باشد، None برمی‌گردد
+و خودِ سرویس (handlers.py) یک «چکیده‌ی محلی» می‌سازد تا خروجی
+همیشه یک ویس باشد، نه چند ویس کوتاه.
 """
 
 from __future__ import annotations
@@ -10,21 +11,26 @@ import httpx
 
 from .config import CFG
 
-MIN_CHARS = 1600  # کمتر از این خلاصه نمی‌کنیم
+MIN_CHARS = 1400  # کمتر از این اصلاً خلاصه نمی‌کنیم (همان یک ویس درمی‌آید)
 
-PROMPT_FA = """این متن یک پست کانال تلگرام است. آن را طوری خلاصه کن که برای شنیدن با صدا مناسب باشد:
-- همه اعداد و نکات کلیدی حفظ شوند
-- لینک‌ها و تبلیغات حذف شوند
-- طول نهایی حداقل ۴۰٪ متن اصلی
-فقط متن نهایی را بنویس، بدون توضیح:
+# هدف طول: حداکثر ~۱۰۰۰ نویسه → خروجی «یک» ویس می‌شود (max_chars = ۱۴۰۰)
+TARGET_CHARS = 1000
+
+PROMPT_FA = """این متن یک پست کانال تلگرام است. آن را برای شنیدن با صدا خلاصه کن:
+- فقط نکات اصلی و اعداد مهم بمانند
+- لینک‌ها، تبلیغات و تکرارها حذف شوند
+- طول نهایی حداکثر {target} نویسه (حدود یک دقیقه صدا) — این مهم‌ترین قانون است
+- حتماً فارسی، روان و کامل بنویس
+فقط متن نهایی را بنویس، بدون توضیح، بدون عنوان:
 
 {body}"""
 
-PROMPT_EN = """This text is a Telegram channel post. Summarize it so it works well as spoken audio:
-- Keep all key facts and numbers
-- Drop links and promotional filler
-- Keep at least 40% of the original length
-Reply with only the final text:
+PROMPT_EN = """This is a Telegram channel post. Summarize it for listening as audio:
+- Keep only the key points and important numbers
+- Drop links, ads and repetition
+- Final length: at most {target} characters (about one minute of audio) — this is the most important rule
+- Write fluent English
+Reply with only the final text, no title, no notes:
 
 {body}"""
 
@@ -34,7 +40,9 @@ async def maybe_summarize(text: str, lang: str) -> str | None:
     if not CFG.gemini_api_key or len(text) < MIN_CHARS:
         return None
 
-    prompt = (PROMPT_FA if lang == "fa" else PROMPT_EN).format(body=text[:12000])
+    prompt = (PROMPT_FA if lang == "fa" else PROMPT_EN).format(
+        target=TARGET_CHARS, body=text[:12000]
+    )
     payload = {
         "contents": [{"parts": [{"text": prompt}]}],
         "generationConfig": {"maxOutputTokens": 2048, "temperature": 0.3},

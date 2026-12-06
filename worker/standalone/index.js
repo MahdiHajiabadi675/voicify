@@ -22,6 +22,8 @@
  */
 
 // پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
+const VERSION = "2026-12-06.3";
+
 const DEFAULTS = {
   mode: "voice",
   voice_id: "auto",
@@ -739,12 +741,13 @@ async function handleCallback(env, cb) {
   const messageId = cb.message?.message_id;
   const parts = String(cb.data || "").split(":");
 
-  if (parts.length !== 3 || parts[0] !== "cfg" || !messageId) {
+  // قالب «cfg:<بخش>» (مثلاً cfg:close) یا «cfg:<بخش>:<مقدار>»
+  if (parts.length < 2 || parts[0] !== "cfg" || !messageId) {
     await answer(env, cb.id);
     return { ok: true, skipped: "bad_callback" };
   }
   const section = parts[1];
-  const value = parts[2];
+  const value = parts[2] || "";
 
   const role = await roleOf(env, chat, cb.from?.id, false);
   const canManage = role === "owner" || role === "admin";
@@ -886,17 +889,25 @@ async function onWebhook(request, env) {
     // ── دستورات داخل خودِ ورکر اجرا می‌شوند (Actions بیدار نمی‌شود) ──
     if (looksLikeCommand(text)) {
       if (env.TELEGRAM_BOT_TOKEN) {
-        const out = await handleCommand(env, {
-          chat: post.chat,
-          senderId: post.from?.id,
-          text: String(text),
-          settings,
-          viaPost: true,
-        });
-        return json(out);
+        try {
+          const out = await handleCommand(env, {
+            chat: post.chat,
+            senderId: post.from?.id,
+            text: String(text),
+            settings,
+            viaPost: true,
+          });
+          return json(out);
+        } catch (e) {
+          console.error("handleCommand:", e);
+          return json({ ok: false, error: String(e) }, 200);
+        }
       }
-      await enqueuePost(env, post, settings, isEdit); // مسیر قدیمی
-      return json({ ok: true, queued: "command" });
+      // ⚠️ دستور هرگز به صفِ «تبدیل به صدا» نمی‌رود
+      console.error(
+        "❌ دستور کانال نادیده گرفته شد: Secret با نام TELEGRAM_BOT_TOKEN تنظیم نشده"
+      );
+      return json({ ok: true, skipped: "no_bot_token" });
     }
     if (!settings.enabled) return json({ ok: true, skipped: "disabled" });
     if (isEdit && !settings.edit_updates) return json({ ok: true, skipped: "edit_off" });
@@ -906,20 +917,39 @@ async function onWebhook(request, env) {
     return json({ ok: true, queued: "post" });
   }
 
-  // پیام خصوصی (راهنما/پشتیبانی)
+  // ── پیام‌های متنی (همه‌ی انواع چت: خصوصی، گروه، سوپرگروپ، کانال) ──
   const msg = update.message;
-  if (msg && msg.chat?.type === "private") {
+  if (msg) {
     const text = String(msg.text ?? msg.caption ?? "");
+    const ctype = String(msg.chat?.type || "");
 
     // ── دستورات داخل خودِ ورکر اجرا می‌شوند (Actions بیدار نمی‌شود) ──
-    if (env.TELEGRAM_BOT_TOKEN && looksLikeCommand(text)) {
-      const out = await handleCommand(env, {
-        chat: msg.chat,
-        senderId: msg.from?.id,
-        text,
-        viaPost: false,
-      });
-      return json(out);
+    if (looksLikeCommand(text)) {
+      if (env.TELEGRAM_BOT_TOKEN) {
+        try {
+          const out = await handleCommand(env, {
+            chat: msg.chat,
+            senderId: msg.from?.id,
+            text,
+            viaPost: false,
+          });
+          return json(out);
+        } catch (e) {
+          console.error("handleCommand:", e);
+          return json({ ok: false, error: String(e) }, 200);
+        }
+      }
+      // بدون توکن ربات نمی‌توان جواب داد — هرگز دستور را به صفِ تبدیل نفرست
+      console.error(
+        "❌ دستور نادیده گرفته شد: Secret با نام TELEGRAM_BOT_TOKEN تنظیم نشده است"
+      );
+      return json({ ok: true, skipped: "no_bot_token" });
+    }
+
+    // فقط پیام خصوصی می‌تواند «تبدیل متن به صدا» باشد؛
+    // در گروه/سوپرگروپ پیام متنی عادی کاری ندارد (پستِ کانال از channel_post می‌آید).
+    if (ctype !== "private") {
+      return json({ ok: true, skipped: "group_text" });
     }
 
     // ── کنترل دسترسی در مرحله‌ی Worker (صرفه‌جویی در اجرای Actions) ──
@@ -944,7 +974,7 @@ async function onWebhook(request, env) {
       chat: msg.chat,
       from: msg.from,
       message_id: msg.message_id,
-      text: msg.text ?? msg.caption ?? "",
+      text,
       entities: msg.entities ?? msg.caption_entities ?? [],
       settings,
     });
@@ -954,14 +984,21 @@ async function onWebhook(request, env) {
   // کلیک روی دکمه‌های شیشه‌ای
   const cb = update.callback_query;
   if (cb) {
-    const chat = cb.message?.chat;
-
     // ── دکمه‌ها داخل خودِ ورکر (بدون بیدار کردن Actions) ──
     if (env.TELEGRAM_BOT_TOKEN) {
-      const out = await handleCallback(env, cb);
-      return json(out);
+      try {
+        const out = await handleCallback(env, cb);
+        return json(out);
+      } catch (e) {
+        console.error("handleCallback:", e);
+        try {
+          await answer(env, cb.id, "⚠️ خطای داخلی ربات — دوباره امتحان کنید.", true);
+        } catch { /* بی‌اهمیت */ }
+        return json({ ok: false, error: String(e) }, 200);
+      }
     }
 
+    const chat = cb.message?.chat;
     const settings = chat ? await getChannel(env, chat.id) : undefined;
     await env.JOBS.send({
       kind: "callback",
@@ -1054,8 +1091,10 @@ async function debugInfo(request, env) {
 
   const out = {
     ok: true,
+    version: VERSION,
     time: new Date().toISOString(),
     bindings: { DB: !!env.DB, JOBS: !!env.JOBS },
+    verdict: [],
     secrets: {
       TELEGRAM_WEBHOOK_SECRET: !!env.TELEGRAM_WEBHOOK_SECRET,
       INTERNAL_TOKEN: !!env.INTERNAL_TOKEN,
@@ -1123,8 +1162,21 @@ async function debugInfo(request, env) {
             last_error: j.result.last_error_message || "(بدون خطا ✅)",
           }
         : j;
+      if (j.ok) {
+        if (!j.result.url) {
+          out.verdict.push("❌ هیچ وب‌هوکی ثبت نشده → تلگرام اصلاً به ورکر نمی‌فرستد");
+        } else if (j.result.last_error_message) {
+          out.verdict.push("❌ آخرین خطای وب‌هوک تلگرام: " + j.result.last_error_message);
+        }
+        if (j.result.pending_update_count > 10) {
+          out.verdict.push(
+            `⚠️ ${j.result.pending_update_count} آپدیت در صف تلگرام مانده (پردازش کند/خطا)`
+          );
+        }
+      }
     } catch (e) {
       out.telegram_webhook = "❌ خطا: " + String(e);
+      out.verdict.push("❌ اتصال به api.telegram.org ناموفق: " + String(e));
     }
   } else {
     out.telegram_webhook = "(برای دیدن وضعیت وب‌هوک، توکن ربات را به‌عنوان Secret با نام TELEGRAM_BOT_TOKEN بگذار)";
@@ -1179,6 +1231,27 @@ async function debugInfo(request, env) {
     out.github = "❌ GITHUB_REPO یا GITHUB_TOKEN تنظیم نشده";
   }
 
+  // ── جمع‌بندی سریع: کدام قطعه قطع است ──
+  if (!env.TELEGRAM_BOT_TOKEN) {
+    out.verdict.push(
+      "❌ TELEGRAM_BOT_TOKEN (Secret) تنظیم نشده → دستورات و دکمه‌ها اصلاً جواب نمی‌دهند"
+    );
+  }
+  if (!env.TELEGRAM_WEBHOOK_SECRET) {
+    out.verdict.push("❌ TELEGRAM_WEBHOOK_SECRET تنظیم نشده → وب‌هوک همه را 401 رد می‌کند");
+  }
+  if (!env.DB) out.verdict.push("❌ BINDING با نام DB وجود ندارد");
+  if (!env.JOBS) out.verdict.push("❌ BINDING با نام JOBS وجود ندارد");
+  if (!String(env.ADMIN_IDS || "").trim()) {
+    out.verdict.push("⚠️ Variable با نام ADMIN_IDS خالی است → هیچ‌کس «مدیر ارشد» نیست");
+  }
+  if (out.tables) {
+    for (const [t, st] of Object.entries(out.tables)) {
+      if (st !== "✅") out.verdict.push(`❌ جدول ${t} ساخته نشده → /migrate را باز کن`);
+    }
+  }
+  if (!out.verdict.length) out.verdict.push("✅ همه‌ی قطعات پایه سالم است");
+
   return json(out, 200);
 }
 
@@ -1187,7 +1260,7 @@ export default {
     const url = new URL(request.url);
     try {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/healthz")) {
-        return json({ ok: true, service: "voicify-worker" });
+        return json({ ok: true, service: "voicify-worker", version: VERSION });
       }
 
       if (request.method === "GET" && url.pathname === "/debug") {

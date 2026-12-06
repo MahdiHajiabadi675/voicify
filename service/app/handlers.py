@@ -178,9 +178,16 @@ async def handle_post(payload: dict[str, Any]) -> None:
 
     workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
     try:
-        # ── خلاصه‌سازی اختیاری ──
+        # ── خلاصه‌سازی اختیاری → هدف: «یک» ویس، نه چند ویس کوتاه ──
         if settings.get("summarize"):
             summary = await llm.maybe_summarize(prepared.text, prepared.lang)
+            if not summary and len(prepared.text) > CFG.max_chars:
+                # کلید LLM نیست یا خلاصه‌سازی شکست خورد → چکیده‌ی محلی،
+                # تا پست بلند به اندازه‌ی یک ویس کوتاه شود.
+                summary = textprep.condense(
+                    prepared.text, budget=int(CFG.max_chars * 0.72)
+                )
+                print(f"[llm] چکیده‌ی محلی ساخته شد ({len(summary)} نویسه)")
             if summary:
                 prepared = textprep.Prepared(text=summary, lang=prepared.lang)
 

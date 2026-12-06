@@ -135,6 +135,36 @@ def split_long(text: str, max_chars: int = 1400) -> list[str]:
     return final
 
 
+def condense(text: str, budget: int = 1000) -> str:
+    """چکیده‌ی بدون مدل — وقتی کلید LLM نیست یا خلاصه‌سازی شکست خورد.
+
+    هدف: متن بلند را به اندازه‌ی **یک ویس** برساند (پیش‌فرض `max_chars` یعنی
+    ۱۴۰۰ نویسه؛ اینجا ۱۰۰۰ نویسه تا قطعه‌ی دومی ساخته نشود).
+
+    روش: جمله‌به‌جمله از ابتدای متن جلو می‌رویم تا بودجه پر شود —
+    برای پست‌های خبری که خبر اصلی معمولاً در جمله‌های اول است.
+    """
+    text = (text or "").strip()
+    if len(text) <= budget:
+        return text
+
+    parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(text) if p.strip()]
+    kept: list[str] = []
+    used = 0
+    for sentence in parts:
+        if used + len(sentence) + 1 > budget:
+            break
+        kept.append(sentence)
+        used += len(sentence) + 1
+
+    if not kept:
+        # اولین جمله خودش از بودجه بزرگ‌تر است → برش سخت
+        cut = text.rfind(" ", 0, budget)
+        cut = cut if cut > budget // 2 else budget
+        return text[:cut].strip() + " …"
+    return " ".join(kept)
+
+
 def post_link(chat: dict, message_id: int | None) -> str | None:
     """لینک پست اصلی در کانال (برای قرار دادن در کپشن)."""
     if not message_id:
