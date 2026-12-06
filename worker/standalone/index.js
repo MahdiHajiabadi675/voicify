@@ -22,7 +22,7 @@
  */
 
 // پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
-const VERSION = "2026-12-06.5";
+const VERSION = "2026-12-07.1";
 
 const DEFAULTS = {
   mode: "voice",
@@ -88,7 +88,110 @@ async function getChannel(env, chatId) {
   }
 }
 
-async function upsertChannel(env, chatId, patch, meta = {}) {
+// ══════════════════════════════════════════════════════════════
+//  «دامنه» تنظیمات (Scope)
+//
+//  ❌ باگ قبلی: تنظیمات در chat_id همان چتی ذخیره می‌شد که دکمه
+//     زده شده بود (مثلاً پیام خصوصی شما) ولی پست‌های کانال با
+//     chat_id کانال خوانده می‌شدند → تنظیمات هرگز اعمال نمی‌شد!
+//
+//  ✅ راه‌حل: ردیف شماره‌ی 0  = «تنظیمات سراسری» (پیش‌فرض همه‌ی
+//     کانال‌ها و کاربران). پیام خصوصی همیشه سراسری است؛ هر کانال/
+//     گروه می‌تواند روی آن «سری» (override) بسازد.
+// ══════════════════════════════════════════════════════════════
+const GLOBAL_ID = 0;
+
+const FIELD_LABELS = {
+  mode: "نوع خروجی",
+  voice_id: "صدا",
+  summarize: "خلاصه‌سازی",
+  music: "موسیقی",
+  edit_updates: "ادیت پست",
+  daily_limit: "سقف روزانه",
+  translate: "ترجمه",
+  enabled: "فعال/غیرفعال",
+};
+
+function isPrivateChat(chat) {
+  return String(chat?.type || "") === "private";
+}
+
+/** chat_id ای که تنظیمات باید در آن خوانده/نوشته شود */
+function scopeId(chat) {
+  return isPrivateChat(chat) ? GLOBAL_ID : Number(chat.id);
+}
+
+/** خواندن خامِ یک ردیف (بدون اعمال پیش‌فرض‌ها) */
+async function rawSettings(env, chatId) {
+  try {
+    return (await env.DB.prepare(SELECT_SQL).bind(chatId).first()) || null;
+  } catch (e) {
+    console.error("rawSettings:", e);
+    return null;
+  }
+}
+
+/**
+ * تنظیمات مؤثرِ یک چت = تنظیمات سراسری + سریِ همان کانال.
+ *  • پیام خصوصی  → فقط سراسری (پس روی همه‌ی کانال‌ها و کاربران اثر دارد)
+ *  • کانال/گروه  → سراسری به‌علاوه‌ی مقادیر اختصاصی همان کانال
+ */
+async function getSettings(env, chat) {
+  const global = withDefaults(await rawSettings(env, GLOBAL_ID), GLOBAL_ID);
+
+  if (isPrivateChat(chat)) {
+    return { ...global, chat_id: GLOBAL_ID, scope: "global", overridden: [] };
+  }
+
+  const row = await rawSettings(env, chat.id);
+  // ⚠️ نکته: نباید fromDefaults استفاده کنیم وگرنه وقتی ردیف کانال
+  //    وجود ندارد، «پیش‌فرض سیستم» روی مقادیر سراسری می‌نشیند.
+  const own = {};
+  if (row) for (const k of Object.keys(row)) if (row[k] !== null && row[k] !== undefined) own[k] = row[k];
+
+  const merged = { ...global, ...own, chat_id: Number(chat.id), scope: "channel" };
+  // کلیدهایی که با مقدار سراسری فرق دارند = تنظیم اختصاصیِ همین کانال
+  merged.overridden = row
+    ? CHANNEL_COLS.filter((k) => row[k] !== undefined && row[k] !== null && row[k] !== global[k])
+    : [];
+  return merged;
+}
+
+/** نوشتن تنظیمات در دامنه‌ی درست (خصوصی → سراسری) */
+async function saveSettings(env, chat, patch, meta = {}) {
+  if (isPrivateChat(chat)) await upsertChannel(env, GLOBAL_ID, patch, meta);
+  else {
+    // ردیف کانال اگر نبود، از مقادیر سراسری پر می‌شود تا چیزی «سری» نشود
+    const init = await rawSettings(env, GLOBAL_ID);
+    await upsertChannel(env, Number(chat.id), patch, meta, init);
+  }
+  return getSettings(env, chat);
+}
+
+/** بازگشت کانال به تنظیمات سراسری (حذف سری‌ها) */
+async function resetSettings(env, chat) {
+  if (isPrivateChat(chat)) return null;
+  try {
+    await env.DB.prepare("DELETE FROM channels WHERE chat_id = ?")
+      .bind(Number(chat.id)).run();
+  } catch (e) {
+    console.error("resetSettings:", e);
+  }
+  return getSettings(env, chat);
+}
+
+/** حذف فیلدهای داخلی از تنظیماتی که به سرویس پایتون/گیت‌هاب می‌رود */
+function cleanSettings(s, chatId) {
+  const out = {};
+  for (const k of CHANNEL_COLS) out[k] = s[k] ?? DEFAULTS[k];
+  out.chat_id = chatId ?? s.chat_id ?? null;
+  out.username = s.username ?? null;
+  out.title = s.title ?? null;
+  out.updated_at = s.updated_at ?? null;
+  return out;
+}
+
+async function upsertChannel(env, chatId, patch, meta = {}, initRow = null) {
   const sets = [];
   const binds = [];
 
@@ -116,6 +219,9 @@ async function upsertChannel(env, chatId, patch, meta = {}) {
     .first();
 
   if (!exists) {
+    // ستون‌هایی که در این نوبت عوض نشدند: از ردیف سراسری پر شوند
+    // (نه از پیش‌فرض سیستم) تا کانال تازه، بی‌دلیل «سری» نسازد.
+    const init = initRow || {};
     await env.DB.prepare(
       `INSERT INTO channels (chat_id, username, title, added_by, ${CHANNEL_COLS.join(", ")})
        VALUES (?, ?, ?, ?, ${CHANNEL_COLS.map(() => "?").join(", ")})`
@@ -125,7 +231,7 @@ async function upsertChannel(env, chatId, patch, meta = {}) {
         meta.username ?? null,
         meta.title ?? null,
         meta.added_by ?? null,
-        ...CHANNEL_COLS.map((k) => (k in patch ? patch[k] : DEFAULTS[k]))
+        ...CHANNEL_COLS.map((k) => (k in patch ? patch[k] : (init[k] ?? DEFAULTS[k])))
       )
       .run();
   } else if (sets.length) {
@@ -201,6 +307,7 @@ function looksLikeCommand(text) {
 const RESTRICTED = new Set([
   "settings", "mode", "voice", "summarize", "music",
   "translate", "on", "off", "limit", "jobs", "stats",
+  "admin",
 ]);
 
 const MODES = { voice: "🔊 صوت", video: "🎬 ویدیو", both: "🔀 هر دو" };
@@ -351,10 +458,11 @@ function menuText(role) {
   if (role === "owner" || role === "admin") {
     lines.push("دستورات مدیریتی:");
     for (const [c, d] of MANAGE_CMDS) lines.push(`\`${c}\` — ${d}`);
+    if (role === "owner") lines.push("`/admin` — 👑 داشبورد مدیر: همه‌ی کانال‌ها، مصرف و سقف روزانه");
     lines.push(
       "",
       role === "owner"
-        ? "👑 مدیر ارشد: در همه‌ی چت‌ها و در پیام خصوصی به همه‌چیز دسترسی دارید."
+        ? "👑 مدیر ارشد: در همه‌ی چت‌ها و در پیام خصوصی به همه‌چیز دسترسی دارید.\n💡 در پیام خصوصی `/settings` بزنید تا «تنظیمات سراسری» (پیش‌فرض همه‌ی کانال‌ها) را عوض کنید."
         : "🛡️ دسترسی شما به همین چت محدود است.",
       "",
       "در کانال کافیست `/settings` بزنید تا پنل دکمه‌دار باز شود."
@@ -384,6 +492,9 @@ function kbMenu(role) {
       { text: "🩺 وضعیت", callback_data: "cfg:cmd:status" },
     ]);
   }
+  if (role === "owner") {
+    rows.push([{ text: "👑 مدیریت کانال‌ها و مصرف", callback_data: "cfg:cmd:admin" }]);
+  }
   rows.push([
     { text: "🆔 آیدی من", callback_data: "cfg:cmd:whoami" },
     { text: "❓ راهنما", callback_data: "cfg:cmd:help" },
@@ -395,8 +506,21 @@ function kbMenu(role) {
 // ── پنل تنظیمات ────────────────────────────────────────────
 
 function settingsText(s, title) {
+  const scope = s.scope === "global" || s.chat_id === GLOBAL_ID;
   const lines = ["⚙️ تنظیمات ربات صوتی"];
   if (title) lines.push(`کانال: ${title}`);
+  lines.push(
+    scope
+      ? "\n🌐 دامنه: تنظیمات سراسری\nاین مقادیر پیش‌فرضِ همه‌ی کانال‌ها و همه‌ی کاربران‌اند."
+      : "\n🎯 دامنه: همین کانال/گروه\n(روی تنظیمات سراسری سوار می‌شود)"
+  );
+  const ov = Array.isArray(s.overridden) ? s.overridden : [];
+  if (!scope && ov.length) {
+    lines.push("📦 سری‌های اختصاصی: " + ov.map((k) => FIELD_LABELS[k] || k).join(" · "));
+  }
+  if (!scope && !ov.length) {
+    lines.push("📦 هنوز تنظیم اختصاصی‌ای ثبت نشده — از مقادیر سراسری پیروی می‌کند.");
+  }
   lines.push(
     "",
     `🎛️ نوع خروجی: ${MODES[s.mode] || s.mode}`,
@@ -407,29 +531,35 @@ function settingsText(s, title) {
     `📊 سقف روزانه: ${Number(s.daily_limit) ? `${s.daily_limit} پست در روز` : "نامحدود"}`,
     `🚦 وضعیت: ${Number(s.enabled) ? "✅ فعال" : "❌ غیرفعال"}`,
     "",
-    "هر پست جدیدِ کانال، بلافاصله و به‌صورت خودکار به صدا تبدیل می‌شود."
+    scope
+      ? "هر کانالِ تازه، بلافاصله از همین مقادیر استفاده می‌کند."
+      : "هر پست جدیدِ همین کانال، بلافاصله صوتی می‌شود."
   );
   return lines.join("\n");
 }
 
 function kbMain(s) {
-  return {
-    inline_keyboard: [
-      [
-        { text: `🎛️ خروجی: ${MODES[s.mode] || s.mode}`, callback_data: "cfg:mode:open" },
-        { text: `🗣️ ${voiceLabel(s.voice_id)}`, callback_data: "cfg:voice:open" },
-      ],
-      [
-        { text: `✂️ خلاصه: ${s.summarize ? "✅" : "❌"}`, callback_data: "cfg:toggle:summarize" },
-        { text: `🎵 موسیقی: ${s.music ? "✅" : "❌"}`, callback_data: "cfg:toggle:music" },
-      ],
-      [
-        { text: `🔁 ادیت پست: ${s.edit_updates ? "✅" : "❌"}`, callback_data: "cfg:toggle:edit_updates" },
-        { text: `🚦 ${s.enabled ? "✅ فعال" : "❌ غیرفعال"}`, callback_data: "cfg:toggle:enabled" },
-      ],
-      [{ text: "❌ بستن", callback_data: "cfg:close" }],
+  const scope = s.scope === "global" || s.chat_id === GLOBAL_ID;
+  const rows = [
+    [
+      { text: `🎛️ خروجی: ${MODES[s.mode] || s.mode}`, callback_data: "cfg:mode:open" },
+      { text: `🗣️ ${voiceLabel(s.voice_id)}`, callback_data: "cfg:voice:open" },
     ],
-  };
+    [
+      { text: `✂️ خلاصه: ${s.summarize ? "✅" : "❌"}`, callback_data: "cfg:toggle:summarize" },
+      { text: `🎵 موسیقی: ${s.music ? "✅" : "❌"}`, callback_data: "cfg:toggle:music" },
+    ],
+    [
+      { text: `🔁 ادیت پست: ${s.edit_updates ? "✅" : "❌"}`, callback_data: "cfg:toggle:edit_updates" },
+      { text: `🚦 ${s.enabled ? "✅ فعال" : "❌ غیرفعال"}`, callback_data: "cfg:toggle:enabled" },
+    ],
+  ];
+  if (!scope) {
+    // کانال/گروه: امکان بازگشت به مقادیر سراسری
+    rows.push([{ text: "↩️ بازگشت به تنظیمات سراسری", callback_data: "cfg:reset" }]);
+  }
+  rows.push([{ text: "❌ بستن", callback_data: "cfg:close" }]);
+  return { inline_keyboard: rows };
 }
 
 function kbMode(s) {
@@ -461,16 +591,19 @@ function kbVoice(s) {
 // ── مانیتورینگ ────────────────────────────────────────────
 
 async function loadStats(env, chatId, days) {
-  const out = { ok: true, chat: chatId };
+  // chatId === 0 یعنی «همه‌ی کانال‌ها» (مالک در پیام خصوصی)
+  const all = !chatId;
+  const where = all ? "" : " WHERE chat_id = ?";
+  const out = { ok: true, chat: chatId || 0, all };
   try {
     out.totals =
       (await env.DB.prepare(
         `SELECT COUNT(*) AS total,
                 COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
                 COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
-         FROM jobs WHERE chat_id = ?`
+         FROM jobs${where}`
       )
-        .bind(chatId)
+        .bind(...(all ? [] : [chatId]))
         .first()) || { total: 0, done: 0, failed: 0 };
   } catch (e) {
     out.totals_error = String(e);
@@ -479,12 +612,12 @@ async function loadStats(env, chatId, days) {
     out.daily =
       (
         await env.DB.prepare(
-          `SELECT day, count FROM usage_daily
-           WHERE chat_id = ? AND day >= date('now', ?)
+          `SELECT chat_id, day, count FROM usage_daily
+           WHERE ${all ? "" : "chat_id = ? AND "}day >= date('now', ?)
            ORDER BY day DESC`
         )
-          .bind(chatId, `-${days} days`)
-          .all()
+        .bind(...(all ? [`-${days} days`] : [chatId, `-${days} days`]))
+        .all()
       ).results ?? [];
   } catch (e) {
     out.daily_error = String(e);
@@ -493,13 +626,13 @@ async function loadStats(env, chatId, days) {
     out.recent =
       (
         await env.DB.prepare(
-          `SELECT status, mode, engine, chars, seconds, error, message_id,
+          `SELECT chat_id, status, mode, engine, chars, seconds, error, message_id,
                   created_at, finished_at
-           FROM jobs WHERE chat_id = ?
+           FROM jobs${where}
            ORDER BY created_at DESC LIMIT 12`
         )
-          .bind(chatId)
-          .all()
+        .bind(...(all ? [] : [chatId]))
+        .all()
       ).results ?? [];
   } catch (e) {
     out.recent_error = String(e);
@@ -515,9 +648,25 @@ function whenTs(ts) {
   return s || "—";
 }
 
+async function channelTitles(env) {
+  try {
+    const r = await env.DB.prepare(
+      "SELECT chat_id, title, username FROM channels WHERE chat_id <> 0"
+    ).all();
+    const m = new Map();
+    for (const row of r.results ?? []) {
+      m.set(Number(row.chat_id), String(row.title || row.username || ""));
+    }
+    return m;
+  } catch {
+    return new Map();
+  }
+}
+
 async function jobsText(env, chatId, title) {
   const d = await loadStats(env, chatId, 14);
   const rows = d.recent || [];
+  const titles = d.all ? await channelTitles(env) : null;
   if (!rows.length) {
     return (
       "📋 لاگ تبدیل‌ها\n\n" +
@@ -527,6 +676,7 @@ async function jobsText(env, chatId, title) {
   }
   const EMO = { done: "✅", failed: "❌", queued: "⏳", running: "🔄" };
   const lines = ["📋 آخرین تبدیل‌ها"];
+  if (d.all) lines.push("دامنه: همه‌ی کانال‌ها");
   if (title) lines.push(title);
   lines.push("");
   for (const j of rows.slice(0, 10)) {
@@ -535,6 +685,10 @@ async function jobsText(env, chatId, title) {
       `${EMO[j.status] || "•"} ${whenTs(j.created_at)} · ${mode} · ` +
       `${Number(j.chars) || 0} نویسه` +
       (j.seconds ? ` · ${Number(j.seconds).toFixed(1)}s` : "");
+    if (titles) {
+      const t = titles.get(Number(j.chat_id));
+      line += ` · ${t || j.chat_id}`;
+    }
     const err = String(j.error || "").trim();
     if (err) line += `\n    ↳ ⚠️ ${err.slice(0, 90)}`;
     lines.push(line);
@@ -560,6 +714,7 @@ async function statsText(env, chatId, days, title) {
   const d = await loadStats(env, chatId, days);
   const t = d.totals || {};
   const lines = [`📊 آمار ${days} روز اخیر`];
+  if (d.all) lines.push("دامنه: همه‌ی کانال‌ها");
   if (title) lines.push(title);
   lines.push(
     "",
@@ -567,11 +722,15 @@ async function statsText(env, chatId, days, title) {
     `❌ کل تبدیل ناموفق: ${Number(t.failed) || 0}`,
     `📦 کل ثبت‌شده: ${Number(t.total) || 0}`
   );
-  if ((d.daily || []).length) {
+  // روزها (در حالت «همه» چند کانال داریم → جمع می‌زنیم)
+  const byDay = new Map();
+  for (const row of d.daily || []) {
+    byDay.set(row.day, (byDay.get(row.day) || 0) + (Number(row.count) || 0));
+  }
+  if (byDay.size) {
     lines.push("", "روز به روز:");
-    for (const row of d.daily.slice(0, days)) {
-      const c = Number(row.count) || 0;
-      lines.push(`  ${row.day}  ${"█".repeat(Math.min(c, 20))} ${c}`);
+    for (const [day, c] of [...byDay.entries()].slice(0, days)) {
+      lines.push(`  ${day}  ${"█".repeat(Math.min(c, 20))} ${c}`);
     }
   } else {
     lines.push("", "هنوز آمار روزانه‌ای ثبت نشده است.");
@@ -583,10 +742,12 @@ async function statsText(env, chatId, days, title) {
 async function statusText(env, s, title) {
   const d = await loadStats(env, s.chat_id, 14);
   const t = d.totals || {};
+  const scope = s.scope === "global" || s.chat_id === GLOBAL_ID;
   const lines = ["🩺 وضعیت ربات"];
   if (title) lines.push(`کانال: ${title}`);
   lines.push(
     "",
+    `🌐 دامنه: ${scope ? "تنظیمات سراسری (همه‌ی کانال‌ها)" : "همین کانال"}`,
     `🚦 وضعیت: ${Number(s.enabled) ? "✅ فعال" : "❌ غیرفعال"}`,
     `🎛️ نوع خروجی: ${MODES[s.mode] || s.mode}`,
     `🗣️ صدا: ${voiceLabel(s.voice_id)}`,
@@ -601,6 +762,222 @@ async function statusText(env, s, title) {
     `🕐 آخرین به‌روزرسانی تنظیمات: ${whenTs(s.updated_at)}`
   );
   return lines.join("\n");
+}
+
+// ─────────────────────────────────────────────────────────────
+//  👑 داشبورد مدیر: همه‌ی کانال‌ها + مصرف و سقف روزانه
+//  (فقط برای مالک ربات — ADMIN_IDS)
+// ─────────────────────────────────────────────────────────────
+
+const LIMIT_STEPS = [0, 10, 30, 50, 100];
+const ADMIN_PAGE = 5;
+
+function limitLabel(v) {
+  return Number(v) ? `${Number(v)}/روز` : "نامحدود";
+}
+
+function nextLimit(v) {
+  const i = LIMIT_STEPS.indexOf(Number(v) || 0);
+  return LIMIT_STEPS[(i + 1) % LIMIT_STEPS.length];
+}
+
+async function adminSummary(env) {
+  const out = { totals: { total: 0, done: 0, failed: 0 }, todaySum: 0, channels: 0 };
+  try {
+    out.totals =
+      (await env.DB.prepare(
+        `SELECT COUNT(*) AS total,
+                COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+                COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+         FROM jobs`
+      ).first()) || out.totals;
+  } catch (e) {
+    out.totals_error = String(e);
+  }
+  try {
+    const r = await env.DB.prepare(
+      "SELECT COALESCE(SUM(count), 0) AS n FROM usage_daily WHERE day = date('now')"
+    ).first();
+    out.todaySum = Number(r?.n) || 0;
+  } catch (e) {
+    out.today_error = String(e);
+  }
+  try {
+    const r = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM channels WHERE chat_id <> 0"
+    ).first();
+    out.channels = Number(r?.n) || 0;
+  } catch (e) {
+    out.channels_error = String(e);
+  }
+  return out;
+}
+
+/** لیست کانال‌ها + مصرف امروز + آمار کلی هر کدام */
+async function adminPage(env, page) {
+  let rows = [];
+  try {
+    rows =
+      (
+        await env.DB.prepare(
+          `SELECT chat_id, username, title, mode, voice_id, enabled, daily_limit, updated_at
+           FROM channels WHERE chat_id <> 0
+           ORDER BY updated_at DESC LIMIT ? OFFSET ?`
+        ).bind(ADMIN_PAGE, Math.max(0, page) * ADMIN_PAGE).all()
+      ).results ?? [];
+  } catch (e) {
+    return { error: String(e), rows: [], page: 0, totalPages: 1, used: new Map(), jobs: new Map() };
+  }
+
+  let today = [];
+  try {
+    today =
+      (
+        await env.DB.prepare(
+          "SELECT chat_id, count FROM usage_daily WHERE day = date('now')"
+        ).all()
+      ).results ?? [];
+  } catch { /* بی‌اهمیت */ }
+
+  let jobs = [];
+  try {
+    jobs =
+      (
+        await env.DB.prepare(
+          `SELECT chat_id,
+                  COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+                  COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+           FROM jobs GROUP BY chat_id`
+        ).all()
+      ).results ?? [];
+  } catch { /* بی‌اهمیت */ }
+
+  let totalPages = 1;
+  try {
+    const c = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM channels WHERE chat_id <> 0"
+    ).first();
+    totalPages = Math.max(1, Math.ceil((Number(c?.n) || 0) / ADMIN_PAGE));
+  } catch { /* بی‌اهمیت */ }
+
+  return {
+    rows,
+    used: new Map(today.map((r) => [Number(r.chat_id), Number(r.count) || 0])),
+    jobs: new Map(jobs.map((r) => [Number(r.chat_id), r])),
+    page: Math.min(Math.max(0, page), totalPages - 1),
+    totalPages,
+  };
+}
+
+function adminRowLabel(r, used, jobs) {
+  const title = String(r.title || r.username || "").trim() || String(r.chat_id);
+  const u = used.get(Number(r.chat_id)) || 0;
+  const j = jobs.get(Number(r.chat_id)) || {};
+  const lim = Number(r.daily_limit) ? `/${r.daily_limit}` : "";
+  return (
+    `${Number(r.enabled) ? "✅" : "❌"} ${title.slice(0, 22)} · ` +
+    `امروز ${u}${lim} · ✅${Number(j.done) || 0} ❌${Number(j.failed) || 0}`
+  );
+}
+
+async function adminListText(env, page) {
+  const [sum, p] = await Promise.all([adminSummary(env), adminPage(env, page)]);
+  const lines = [
+    "👑 داشبورد مدیر",
+    "────────────────",
+    `📡 کانال‌ها و گروه‌ها: ${sum.channels}`,
+    `✅ تبدیل موفق: ${Number(sum.totals.done) || 0}` +
+      `   ❌ ناموفق: ${Number(sum.totals.failed) || 0}` +
+      `   📦 کل: ${Number(sum.totals.total) || 0}`,
+    `🔁 تولید امروز (همه‌ی کانال‌ها): ${sum.todaySum}`,
+    "",
+  ];
+  if (p.error) lines.push("❌ خطا: " + p.error);
+  else if (!p.rows.length) {
+    lines.push(
+      "هنوز کانالی ثبت نشده است.",
+      "کافیست ربات را به کانال اضافه کنید یا یک پست بگذارید."
+    );
+  } else {
+    lines.push("کانال‌ها (برای مدیریت لمس کنید):");
+    for (const r of p.rows) {
+      lines.push(`• ${adminRowLabel(r, p.used, p.jobs)}`);
+    }
+    lines.push("", `صفحه ${p.page + 1} از ${p.totalPages}`);
+  }
+  return { text: lines.join("\n"), page: p };
+}
+
+async function adminDetailText(env, chatId) {
+  const row = await rawSettings(env, chatId);
+  const s = withDefaults(row, chatId);
+  let used = 0;
+  try {
+    const r = await env.DB.prepare(
+      "SELECT COALESCE(count, 0) AS n FROM usage_daily WHERE chat_id = ? AND day = date('now')"
+    ).bind(chatId).first();
+    used = Number(r?.n) || 0;
+  } catch { /* بی‌اهمیت */ }
+  const j =
+    (await env.DB.prepare(
+      `SELECT COUNT(*) AS total,
+              COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+              COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+       FROM jobs WHERE chat_id = ?`
+    ).bind(chatId).first().catch(() => null)) || {};
+  const title = String(s.title || s.username || "").trim() || String(chatId);
+  return [
+    `👑 کانال: ${title}`,
+    `🆔 ${chatId}`,
+    "",
+    `🚦 وضعیت: ${Number(s.enabled) ? "✅ فعال" : "❌ غیرفعال"}`,
+    `🎛️ نوع خروجی: ${MODES[s.mode] || s.mode}`,
+    `🗣️ صدا: ${voiceLabel(s.voice_id)}`,
+    `✂️ خلاصه‌سازی: ${onoff(s.summarize)}`,
+    `🎵 موسیقی: ${onoff(s.music)}`,
+    "",
+    `📊 سقف روزانه: ${limitLabel(s.daily_limit)}`,
+    `🔁 مصرف امروز: ${used}${Number(s.daily_limit) ? ` از ${s.daily_limit}` : ""}`,
+    `✅ کل موفق: ${Number(j.done) || 0}   ❌ ناموفق: ${Number(j.failed) || 0}   📦 کل: ${Number(j.total) || 0}`,
+    "",
+    `🕒 آخرین تغییر تنظیمات: ${whenTs(s.updated_at)}`,
+  ].join("\n");
+}
+
+function kbAdminList(pg) {
+  const kb = [];
+  const rows = (pg && pg.rows) || [];
+  for (const r of rows) {
+    const label = String(r.title || r.username || "").trim() || String(r.chat_id);
+    kb.push([{ text: `⚙️ ${label.slice(0, 24)}`, callback_data: `cfg:admin:open:${r.chat_id}` }]);
+  }
+  const page = (pg && pg.page) || 0;
+  const totalPages = (pg && pg.totalPages) || 1;
+  const nav = [];
+  if (page > 0) nav.push({ text: "◀️ قبلی", callback_data: `cfg:admin:page:${page - 1}` });
+  if (page + 1 < totalPages)
+    nav.push({ text: "بعدی ▶️", callback_data: `cfg:admin:page:${page + 1}` });
+  if (nav.length) kb.push(nav);
+  kb.push([{ text: "🔄 به‌روزرسانی", callback_data: `cfg:admin:page:${page}` }]);
+  kb.push([{ text: "⚙️ تنظیمات سراسری", callback_data: "cfg:cmd:settings" }]);
+  kb.push([{ text: "❌ بستن", callback_data: "cfg:close" }]);
+  return { inline_keyboard: kb };
+}
+
+function kbAdminDetail(chatId, limit) {
+  return {
+    inline_keyboard: [
+      [
+        { text: "🚦 روشن/خاموش", callback_data: `cfg:admin:toggle:${chatId}` },
+        { text: `📊 سقف: ${limitLabel(limit)}`, callback_data: `cfg:admin:limit:${chatId}:${nextLimit(limit)}` },
+      ],
+      [
+        { text: "↩️ بازگشت به سراسری", callback_data: `cfg:admin:reset:${chatId}` },
+        { text: "⬅️ لیست کانال‌ها", callback_data: "cfg:admin:list" },
+      ],
+      [{ text: "❌ بستن", callback_data: "cfg:close" }],
+    ],
+  };
 }
 
 function metaOf(chat, senderId) {
@@ -649,20 +1026,32 @@ async function handleCommand(env, ctx) {
     return { ok: true, handled: "whoami" };
   }
 
-  const s = ctx.settings || (await getChannel(env, chat.id));
+  const s = ctx.settings || (await getSettings(env, chat));
   const title = chat.title || "";
 
   if (name === "settings") {
     await send(env, chat, settingsText(s, title), kbMain(s));
     return { ok: true, handled: "settings" };
   }
+
+  // 👑 داشبورد مدیر — فقط مالک ربات
+  if (name === "admin") {
+    if (role !== "owner") {
+      await send(env, chat, DENY, null, "Markdown");
+      return { ok: true, handled: "admin_denied" };
+    }
+    const { text: listText, page } = await adminListText(env, 0);
+    await send(env, chat, listText, kbAdminList(page));
+    return { ok: true, handled: "admin" };
+  }
+
   if (name === "jobs") {
-    await send(env, chat, await jobsText(env, chat.id, title));
+    await send(env, chat, await jobsText(env, scopeId(chat), title));
     return { ok: true, handled: "jobs" };
   }
   if (name === "stats") {
     const days = /^\d+$/.test(arg) ? Math.min(Math.max(Number(arg), 1), 90) : 14;
-    await send(env, chat, await statsText(env, chat.id, days, title));
+    await send(env, chat, await statsText(env, scopeId(chat), days, title));
     return { ok: true, handled: "stats" };
   }
   if (name === "status") {
@@ -677,7 +1066,7 @@ async function handleCommand(env, ctx) {
       await send(env, chat, "فرمت: /mode voice یا /mode video یا /mode both");
       return { ok: true, handled: "mode_bad" };
     }
-    await upsertChannel(env, chat.id, { mode: arg }, meta);
+    await saveSettings(env, chat, { mode: arg }, meta);
     await send(env, chat, `✅ نوع خروجی: ${MODES[arg]}`);
     return { ok: true, handled: "mode" };
   }
@@ -688,7 +1077,7 @@ async function handleCommand(env, ctx) {
       await send(env, chat, "فرمت: /voice auto|fa-dilara|fa-farid|en-aria|en-guy");
       return { ok: true, handled: "voice_bad" };
     }
-    await upsertChannel(env, chat.id, { voice_id: key }, meta);
+    await saveSettings(env, chat, { voice_id: key }, meta);
     await send(env, chat, `✅ صدا: ${voiceLabel(key)}`);
     return { ok: true, handled: "voice" };
   }
@@ -704,14 +1093,14 @@ async function handleCommand(env, ctx) {
       await send(env, chat, `فرمت: /${name} on یا /${name} off`);
       return { ok: true, handled: `${name}_bad` };
     }
-    await upsertChannel(env, chat.id, { [name]: on }, meta);
+    await saveSettings(env, chat, { [name]: on }, meta);
     await send(env, chat, `✅ ${name}: ${on ? "روشن" : "خاموش"}`);
     return { ok: true, handled: name };
   }
 
   if (name === "on" || name === "off") {
     const v = name === "on" ? 1 : 0;
-    await upsertChannel(env, chat.id, { enabled: v }, meta);
+    await saveSettings(env, chat, { enabled: v }, meta);
     await send(
       env,
       chat,
@@ -727,7 +1116,7 @@ async function handleCommand(env, ctx) {
       await send(env, chat, "فرمت: /limit 30   (0 = نامحدود)");
       return { ok: true, handled: "limit_bad" };
     }
-    await upsertChannel(env, chat.id, { daily_limit: Number(arg) }, meta);
+    await saveSettings(env, chat, { daily_limit: Number(arg) }, meta);
     await send(env, chat, `✅ سقف روزانه: ${arg}`);
     return { ok: true, handled: "limit" };
   }
@@ -750,12 +1139,91 @@ async function handleCallback(env, cb) {
     return { ok: true, skipped: "bad_callback" };
   }
   const section = parts[1];
-  const value = parts[2] || "";
+  const value = parts.slice(2).join(":"); // ممقدار ممکن است «:» داشته باشد (مثلاً 123:30)
 
   const role = await roleOf(env, chat, cb.from?.id, false);
   const canManage = role === "owner" || role === "admin";
-  const s = await getChannel(env, chat.id);
+  const s = await getSettings(env, chat);
   const title = chat.title || "";
+
+  // ── 👑 داشبورد مدیر (فقط مالک) ──
+  if (section === "admin") {
+    if (role !== "owner") {
+      await answer(env, cb.id, "🔒 این بخش فقط برای مدیر ارشد ربات است.", true);
+      return { ok: true, handled: "admin_denied" };
+    }
+    const sp = value === "" ? [] : value.split(":");
+    const action = sp[0] || "list";
+    const p = (n) => (Number.isFinite(Number(n)) ? Number(n) : 0);
+
+    if (action === "list" || action === "page") {
+      const page = p(sp[1] || 0);
+      const { text, page: pg } = await adminListText(env, page);
+      await answer(env, cb.id);
+      await editMsg(env, chat.id, messageId, text, kbAdminList(pg));
+      return { ok: true, handled: "admin_list" };
+    }
+
+    if (action === "open") {
+      const target = p(sp[1]);
+      if (!target) { await answer(env, cb.id); return { ok: true, handled: "admin_bad" }; }
+      const row = await rawSettings(env, target);
+      const cs = withDefaults(row, target);
+      await answer(env, cb.id);
+      await editMsg(
+        env, chat.id, messageId,
+        await adminDetailText(env, target),
+        kbAdminDetail(target, cs.daily_limit)
+      );
+      return { ok: true, handled: "admin_open" };
+    }
+
+    if (action === "toggle") {
+      const target = p(sp[1]);
+      const row = await rawSettings(env, target);
+      const cs = withDefaults(row, target);
+      const nv = Number(cs.enabled) ? 0 : 1;
+      await upsertChannel(env, target, { enabled: nv });
+      await answer(env, cb.id, nv ? "✅ کانال فعال شد" : "❌ کانال غیرفعال شد");
+      await editMsg(
+        env, chat.id, messageId,
+        await adminDetailText(env, target),
+        kbAdminDetail(target, cs.daily_limit)
+      );
+      return { ok: true, handled: "admin_toggle" };
+    }
+
+    if (action === "limit") {
+      const target = p(sp[1]);
+      const lim = p(sp[2]);
+      await upsertChannel(env, target, { daily_limit: lim });
+      await answer(env, cb.id, `📊 سقف روزانه: ${limitLabel(lim)}`);
+      await editMsg(
+        env, chat.id, messageId,
+        await adminDetailText(env, target),
+        kbAdminDetail(target, lim)
+      );
+      return { ok: true, handled: "admin_limit" };
+    }
+
+    if (action === "reset") {
+      const target = p(sp[1]);
+      const row = await rawSettings(env, target);
+      if (row) {
+        await env.DB.prepare("DELETE FROM channels WHERE chat_id = ?").bind(target).run();
+      }
+      await answer(env, cb.id, "↩️ تنظیمات اختصاصی کانال پاک شد → از تنظیمات سراسری پیروی می‌کند");
+      await editMsg(
+        env, chat.id, messageId,
+        await adminDetailText(env, target),
+        kbAdminDetail(target, 0)
+      );
+      return { ok: true, handled: "admin_reset" };
+    }
+
+    await answer(env, cb.id);
+    return { ok: true, handled: "admin_unknown" };
+  }
 
   // دکمه‌های منو → سطح دسترسی را خودِ دستور چک می‌کند
   if (section === "cmd") {
@@ -802,7 +1270,7 @@ async function handleCallback(env, cb) {
       await answer(env, cb.id);
       return { ok: true, handled: "mode_bad" };
     }
-    const ns = await upsertChannel(env, chat.id, { mode: value }, metaOf(chat, cb.from?.id));
+    const ns = await saveSettings(env, chat, { mode: value }, metaOf(chat, cb.from?.id));
     await answer(env, cb.id, `نوع خروجی: ${MODES[value]}`);
     await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
     return { ok: true, handled: "mode" };
@@ -818,10 +1286,18 @@ async function handleCallback(env, cb) {
       await answer(env, cb.id);
       return { ok: true, handled: "voice_bad" };
     }
-    const ns = await upsertChannel(env, chat.id, { voice_id: value }, metaOf(chat, cb.from?.id));
+    const ns = await saveSettings(env, chat, { voice_id: value }, metaOf(chat, cb.from?.id));
     await answer(env, cb.id, `صدا: ${voiceLabel(value)}`);
     await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
     return { ok: true, handled: "voice" };
+  }
+
+  if (section === "reset") {
+    // کانال/گروه به تنظیمات سراسری برمی‌گردد
+    await answer(env, cb.id, "↩️ تنظیمات اختصاصی پاک شد — از تنظیمات سراسری پیروی می‌کند");
+    const ns = await resetSettings(env, chat);
+    if (ns) await editMsg(env, chat.id, messageId, settingsText(ns, title), kbMain(ns));
+    return { ok: true, handled: "reset" };
   }
 
   if (section === "toggle") {
@@ -830,9 +1306,9 @@ async function handleCallback(env, cb) {
       await answer(env, cb.id);
       return { ok: true, handled: "toggle_bad" };
     }
-    const ns = await upsertChannel(
+    const ns = await saveSettings(
       env,
-      chat.id,
+      chat,
       { [value]: Number(s[value]) ? 0 : 1 },
       metaOf(chat, cb.from?.id)
     );
@@ -856,7 +1332,8 @@ async function enqueuePost(env, post, settings, edit) {
     message_id: post.message_id,
     text,
     entities: entitiesOf(post),
-    settings,
+    // فقط فیلدهای تنظیمات — فیلدهای داخلی (scope/overridden) به سرویس نمی‌رود
+    settings: cleanSettings(settings, post.chat.id),
   };
   await env.JOBS.send(payload);
 }
@@ -889,7 +1366,7 @@ async function onWebhook(request, env) {
   const isEdit = !!update.edited_channel_post;
 
   if (post) {
-    const settings = await getChannel(env, post.chat.id);
+    const settings = await getSettings(env, post.chat);
     const text = bodyOf(post);
 
     // ── دستورات داخل خودِ ورکر اجرا می‌شوند (Actions بیدار نمی‌شود) ──
@@ -972,7 +1449,7 @@ async function onWebhook(request, env) {
       return json({ ok: true, skipped: "guest" });
     }
 
-    const settings = await getChannel(env, msg.chat.id);
+    const settings = await getSettings(env, msg.chat);
     await env.JOBS.send({
       kind: "post",
       edit: false,
@@ -981,7 +1458,7 @@ async function onWebhook(request, env) {
       message_id: msg.message_id,
       text,
       entities: msg.entities ?? msg.caption_entities ?? [],
-      settings,
+      settings: cleanSettings(settings, msg.chat.id),
     });
     return json({ ok: true, queued: "private" });
   }
@@ -1004,7 +1481,7 @@ async function onWebhook(request, env) {
     }
 
     const chat = cb.message?.chat;
-    const settings = chat ? await getChannel(env, chat.id) : undefined;
+    const settings = chat ? await getSettings(env, chat) : undefined;
     await env.JOBS.send({
       kind: "callback",
       callback_id: cb.id,
@@ -1013,7 +1490,7 @@ async function onWebhook(request, env) {
       message_id: cb.message?.message_id,
       text: cb.message?.text ?? "",
       data: cb.data ?? "",
-      settings,
+      settings: settings ? cleanSettings(settings, (chat ?? {}).id) : undefined,
     });
     return json({ ok: true, queued: "callback" });
   }
@@ -1191,6 +1668,28 @@ async function debugInfo(request, env) {
         const r = await env.DB.prepare("SELECT COUNT(*) AS n FROM updates").first();
         out.updates_received = r ? r.n : null;
       } catch { /* بی‌اهمیت */ }
+
+      // ── دامنه‌ی تنظیمات: تنظیمات سراسری (chat_id=0) + تعداد کانال‌ها ──
+      try {
+        const g = await rawSettings(env, GLOBAL_ID);
+        out.settings_scope = g
+          ? {
+              global_row: "✅ ثبت شده",
+              voice_id: g.voice_id,
+              mode: g.mode,
+              summarize: Number(g.summarize) ? "on" : "off",
+              music: Number(g.music) ? "on" : "off",
+              enabled: Number(g.enabled) ? 1 : 0,
+              updated_at: g.updated_at || null,
+            }
+          : "⚠️ هنوز تنظیمات سراسری ذخیره نشده — یک‌بار در پیام خصوصی /settings بزنید";
+        const c = await env.DB.prepare(
+          "SELECT COUNT(*) AS n FROM channels WHERE chat_id <> 0"
+        ).first();
+        out.channels_registered = c ? c.n : null;
+      } catch (e) {
+        out.settings_scope = "❌ " + String(e);
+      }
     } catch (e) {
       out.d1 = "❌ خطا: " + String(e);
     }
@@ -1395,7 +1894,8 @@ export default {
         const m = url.pathname.match(/^\/api\/channels\/(-?\d+)$/);
         if (m) {
           const chatId = Number(m[1]);
-          if (request.method === "GET") return json(await getChannel(env, chatId));
+          const scopeChat = { id: chatId, type: chatId === GLOBAL_ID ? "private" : "channel" };
+          if (request.method === "GET") return json(await getSettings(env, scopeChat));
           if (request.method === "PUT" || request.method === "POST") {
             const patch = await request.json();
             const meta = {
@@ -1406,7 +1906,9 @@ export default {
             delete patch.__username;
             delete patch.__title;
             delete patch.__added_by;
-            return json(await upsertChannel(env, chatId, patch, meta));
+            const init = chatId === GLOBAL_ID ? null : await rawSettings(env, GLOBAL_ID);
+            await upsertChannel(env, chatId, patch, meta, init);
+            return json(await getSettings(env, scopeChat));
           }
         }
 

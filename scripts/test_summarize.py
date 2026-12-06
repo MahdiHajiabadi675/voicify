@@ -76,7 +76,21 @@ async def fake_summarize(text, lang):  # شبیه‌سازی «کلید نیست
     return None
 
 
-async def run_post(summarize: int, text: str, llm_fn) -> list[str]:
+def _fake_poster(text, out, lang=None, title=None):
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"x")
+    return p
+
+
+async def _fake_video(poster, voice, out, **kw):
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(b"x")
+    return p
+
+
+async def run_post(summarize: int, text: str, llm_fn, mode: str = "voice") -> list[str]:
     tg = FakeTG()
     handlers.TG = tg
     handlers.llm.maybe_summarize = llm_fn
@@ -85,10 +99,14 @@ async def run_post(summarize: int, text: str, llm_fn) -> list[str]:
     handlers.engines.resolve_voice = lambda v, lang: "fa-IR-Test"
     handlers.media.to_voice = fake_to_voice
     handlers.media.pick_music = lambda: None
+    # رندر ویدیو در تست واقعی نمی‌شود (ffmpeg روی فایل جعلی شکست می‌خورد)
+    handlers.media.render_poster = _fake_poster
+    handlers.media.make_video = _fake_video
+    handlers.media.make_karaoke_video = _fake_video
 
     async def get_settings(chat_id, meta=None):
         return {
-            "chat_id": chat_id, "mode": "voice", "voice_id": "auto",
+            "chat_id": chat_id, "mode": mode, "voice_id": "auto",
             "summarize": summarize, "music": 0, "edit_updates": 1,
             "daily_limit": 0, "translate": 0, "enabled": 1,
         }
@@ -132,8 +150,29 @@ async def main() -> None:
     voices2 = await run_post(1, LONG, llm_ok)
     check("با LLM هم فقط ۱ ویس", len(voices2) == 1, f"{len(voices2)} ویس")
 
-    voices3 = await run_post(0, LONG, fake_summarize)
-    check("با summarize=0 پست کامل تقسیم می‌شود", len(voices3) > 1, f"{len(voices3)}")
+    voices3 = await run_post(0, LONG * 4, fake_summarize)
+    check("با summarize=0 پست خیلی بلند تقسیم می‌شود", len(voices3) > 1, f"{len(voices3)}")
+
+    # ── ۳) سقف جداگانه‌ی حالت صدا ─────────────────────────────
+    # قبلاً سقفِ ۱۴۰۰ برای همه بود → پست ۲۰۰۰ نویسه‌ای ۲ ویس می‌شد.
+    v_short = await run_post(0, LONG, fake_summarize)
+    check("پست ~۲۰۰۰ نویسه‌ای در حالت صدا ۱ ویس می‌شود", len(v_short) == 1,
+          f"{len(v_short)} ویس")
+    check("VOICE_MAX_CHARS بزرگ‌تر از MAX_CHARS",
+          CFG.voice_max_chars > CFG.max_chars,
+          f"{CFG.voice_max_chars} <= {CFG.max_chars}")
+
+    v_video = await run_post(0, LONG, fake_summarize, mode="video")
+    check("حالت ویدیو قطعه‌ی کوتاه‌تر می‌خواهد (رندر سنگین)", len(v_video) > 1,
+          f"{len(v_video)} قطعه")
+
+    # ── ۴) دامنه‌ی تنظیمات: پیام خصوصی → ردیف سراسری (0) ──────
+    check("پیام خصوصی → تنظیمات سراسری (0)",
+          handlers._settings_target({"id": 111111, "type": "private"}) == 0)
+    check("کانال → chat_id خود کانال",
+          handlers._settings_target({"id": -1001, "type": "channel"}) == -1001)
+    check("گروه → chat_id خود گروه",
+          handlers._settings_target({"id": -500, "type": "supergroup"}) == -500)
 
 
 asyncio.run(main())

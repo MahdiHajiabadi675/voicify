@@ -42,7 +42,11 @@ class Config:
     music_dir: Path = Path("./assets/music")
 
     # ── رفتار ──
+    # سقف طول هر قطعه/ویدیو (رند سنگین است → کوتاه نگه داشته می‌شود)
     max_chars: int = 1400
+    # سقف طولِ هر قطعه در حالت «صدا»: یک ویس می‌تواند بلند باشد
+    # (پیش‌فرض ۴۰۰۰ یعنی پست ۸۰۰۰ نویسه‌ای به‌جای ۶ ویس، ۲ ویس می‌شود)
+    voice_max_chars: int = 4000
     gemini_api_key: str = ""
     gtts_enabled: bool = True
     piper_bin: str = ""
@@ -99,6 +103,7 @@ _config = Config(
     font_path=_path(os.getenv("FONT_PATH"), "./assets/fonts/Vazirmatn-Bold.ttf"),
     music_dir=_path(os.getenv("MUSIC_DIR"), "./assets/music"),
     max_chars=int(os.getenv("MAX_CHARS", "1400")),
+    voice_max_chars=int(os.getenv("VOICE_MAX_CHARS", "4000")),
     gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
     gtts_enabled=_bool(os.getenv("GTTS_ENABLED"), True),
     piper_bin=os.getenv("PIPER_BIN", "").strip(),

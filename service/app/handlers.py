@@ -102,6 +102,16 @@ def _sender(payload: dict) -> int:
         return 0
 
 
+# ── دامنه‌ی تنظیمات ─────────────────────────────────────────
+# تنظیماتِ «پیام خصوصی» = تنظیمات سراسری (ردیف 0) → پیش‌فرضِ همه‌ی
+# کانال‌ها و همه‌ی کاربران. کانال/گروه می‌تواند روی آن سری بسازد.
+GLOBAL_CHAT_ID = 0
+
+
+def _settings_target(chat: dict) -> int:
+    return GLOBAL_CHAT_ID if str(chat.get("type") or "") == "private" else int(chat.get("id") or 0)
+
+
 async def _role(chat: dict, payload: dict) -> str:
     """سطح دسترسی فرستنده: owner (مالک) | admin (ادمین چت) | user (کاربر عادی)"""
     sender = _sender(payload)
@@ -147,7 +157,9 @@ async def handle_post(payload: dict[str, Any]) -> None:
     if textprep.looks_like_command(text):
         return await handle_command(payload)
 
-    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+    settings = payload.get("settings") or await store.get_settings(
+        _settings_target(chat), chat
+    )
     if not settings.get("enabled", 1):
         return
     if payload.get("edit") and not settings.get("edit_updates", 1):
@@ -165,12 +177,20 @@ async def handle_post(payload: dict[str, Any]) -> None:
     if not prepared.text.strip():
         return
 
+    # ── نوع خروجی + سقف طول هر قطعه ─────────────────────────
+    # ❌ قبلاً سقف ۱۴۰۰ نویسه برای همه‌ی حالت‌ها بود و یک پست بلند
+    #    (مثلاً ۸۰۰۰ نویسه) به ۶ ویس تقسیم می‌شد.
+    # ✅ حالا حالت «صدا» سقف جداگانه و بزرگ‌تری دارد؛ ویدیو چون
+    #    رندر سنگینی دارد همان سقف کوتاه را نگه می‌دارد.
+    mode = str(settings.get("mode", "voice"))
+    limit = CFG.voice_max_chars if mode == "voice" else CFG.max_chars
+
     # سقف روزانه
     if not store.quota_ok(chat_id, int(settings.get("daily_limit", 0) or 0)):
         print(f"[quota] سقف روزانه کانال {chat_id} رسید — رد شد")
         return
 
-    job_id = store.start_job(chat_id, message_id, len(text), str(settings.get("mode", "voice")))
+    job_id = store.start_job(chat_id, message_id, len(text), mode)
     t0 = time.time()
     engine_name: str | None = None
     voice_file_id: str | None = None
@@ -179,22 +199,22 @@ async def handle_post(payload: dict[str, Any]) -> None:
     workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
     try:
         # ── خلاصه‌سازی اختیاری → هدف: «یک» ویس، نه چند ویس کوتاه ──
-        if settings.get("summarize"):
+        # فقط وقتی معنا دارد که متن از سقف یک قطعه بزرگ‌تر باشد.
+        if settings.get("summarize") and len(prepared.text) > limit:
             summary = await llm.maybe_summarize(prepared.text, prepared.lang)
-            if not summary and len(prepared.text) > CFG.max_chars:
+            if not summary:
                 # کلید LLM نیست یا خلاصه‌سازی شکست خورد → چکیده‌ی محلی،
                 # تا پست بلند به اندازه‌ی یک ویس کوتاه شود.
                 summary = textprep.condense(
-                    prepared.text, budget=int(CFG.max_chars * 0.72)
+                    prepared.text, budget=max(400, int(limit * 0.72))
                 )
                 print(f"[llm] چکیده‌ی محلی ساخته شد ({len(summary)} نویسه)")
             if summary:
                 prepared = textprep.Prepared(text=summary, lang=prepared.lang)
 
-        # ── تقسیم پست بلند ──
-        chunks = textprep.split_long(prepared.text, CFG.max_chars)
+        # ── تقسیم پست بلند (فقط اگر از سقف گذشته باشد) ──
+        chunks = textprep.split_long(prepared.text, limit)
         voice = engines.resolve_voice(str(settings.get("voice_id", "auto")), prepared.lang)
-        mode = str(settings.get("mode", "voice"))
         link = textprep.post_link(chat, message_id)
 
         # ── ادیت پست: حذف خروجی‌های قبلی ──
@@ -321,7 +341,9 @@ async def handle_command(payload: dict[str, Any]) -> None:
     command = parts[0].lstrip("/").split("@")[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
 
-    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+    settings = payload.get("settings") or await store.get_settings(
+        _settings_target(chat), chat
+    )
     reply_to = payload.get("message_id") if chat.get("type") == "private" else None
 
     # ── سطح دسترسی ──
@@ -393,7 +415,7 @@ async def handle_command(payload: dict[str, Any]) -> None:
                 chat_id, "فرمت: /mode voice یا /mode video یا /mode both", reply_to=reply_to
             )
             return
-        await store.put_settings(chat_id, {"mode": arg}, meta=_meta(chat, payload))
+        await store.put_settings(_settings_target(chat), {"mode": arg}, meta=_meta(chat, payload))
         await _tg().send_message(chat_id, f"✅ نوع خروجی: {arg}", reply_to=reply_to)
         return
 
@@ -404,7 +426,7 @@ async def handle_command(payload: dict[str, Any]) -> None:
                 chat_id, "فرمت: /voice auto|fa-dilara|fa-farid|en-aria|en-guy", reply_to=reply_to
             )
             return
-        await store.put_settings(chat_id, {"voice_id": arg.lower()}, meta=_meta(chat, payload))
+        await store.put_settings(_settings_target(chat), {"voice_id": arg.lower()}, meta=_meta(chat, payload))
         await _tg().send_message(chat_id, f"✅ صدا: {arg}", reply_to=reply_to)
         return
 
@@ -413,13 +435,13 @@ async def handle_command(payload: dict[str, Any]) -> None:
         if value is None:
             await _tg().send_message(chat_id, f"فرمت: /{command} on یا /{command} off", reply_to=reply_to)
             return
-        await store.put_settings(chat_id, {command: value}, meta=_meta(chat, payload))
+        await store.put_settings(_settings_target(chat), {command: value}, meta=_meta(chat, payload))
         await _tg().send_message(chat_id, f"✅ {command}: {'روشن' if value else 'خاموش'}", reply_to=reply_to)
         return
 
     if command in {"on", "off"}:
         value = 1 if command == "on" else 0
-        await store.put_settings(chat_id, {"enabled": value}, meta=_meta(chat, payload))
+        await store.put_settings(_settings_target(chat), {"enabled": value}, meta=_meta(chat, payload))
         await _tg().send_message(
             chat_id,
             "✅ ربات برای این کانال فعال شد — هر پست جدید صوتی می‌شود."
@@ -433,7 +455,7 @@ async def handle_command(payload: dict[str, Any]) -> None:
         if not arg.isdigit():
             await _tg().send_message(chat_id, "فرمت: /limit 30   (0 = نامحدود)", reply_to=reply_to)
             return
-        await store.put_settings(chat_id, {"daily_limit": int(arg)}, meta=_meta(chat, payload))
+        await store.put_settings(_settings_target(chat), {"daily_limit": int(arg)}, meta=_meta(chat, payload))
         await _tg().send_message(chat_id, f"✅ سقف روزانه: {arg}", reply_to=reply_to)
         return
 
@@ -486,7 +508,9 @@ async def handle_callback(payload: dict[str, Any]) -> None:
         return
 
     section, value = parsed
-    settings = payload.get("settings") or await store.get_settings(chat_id, chat)
+    settings = payload.get("settings") or await store.get_settings(
+        _settings_target(chat), chat
+    )
 
     # ── دکمه‌های منو: سطح دسترسی را خودِ دستورِ مربوطه چک می‌کند ──
     if section == "cmd":
@@ -525,7 +549,7 @@ async def handle_callback(payload: dict[str, Any]) -> None:
             await _tg().answer_callback(cb_id)
             await _edit(chat_id, int(message_id), settings, chat, kb_mode(settings))
             return
-        settings = await store.put_settings(chat_id, {"mode": value}, meta=_meta(chat, payload))
+        settings = await store.put_settings(_settings_target(chat), {"mode": value}, meta=_meta(chat, payload))
         await _tg().answer_callback(cb_id, f"نوع خروجی: {value}")
         await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
         return
@@ -535,7 +559,7 @@ async def handle_callback(payload: dict[str, Any]) -> None:
             await _tg().answer_callback(cb_id)
             await _edit(chat_id, int(message_id), settings, chat, kb_voice(settings))
             return
-        settings = await store.put_settings(chat_id, {"voice_id": value}, meta=_meta(chat, payload))
+        settings = await store.put_settings(_settings_target(chat), {"voice_id": value}, meta=_meta(chat, payload))
         await _tg().answer_callback(cb_id, f"صدا: {value}")
         await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
         return
@@ -545,7 +569,7 @@ async def handle_callback(payload: dict[str, Any]) -> None:
             await _tg().answer_callback(cb_id)
             return
         new_val = 0 if settings.get(value) else 1
-        settings = await store.put_settings(chat_id, {value: new_val}, meta=_meta(chat, payload))
+        settings = await store.put_settings(_settings_target(chat), {value: new_val}, meta=_meta(chat, payload))
         await _tg().answer_callback(cb_id)
         await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
         return

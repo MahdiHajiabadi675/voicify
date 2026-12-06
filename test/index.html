@@ -40,6 +40,18 @@ function fakeDB() {
     if (!tables.has(t)) throw new Error(`no such table: ${t}`);
   }
 
+  const iso = (d) => d.toISOString().slice(0, 10);
+  const daysAgo = (n) => iso(new Date(Date.now() - n * 86400000));
+  const backFrom = (p) => Number(String(p == null ? "-14 days" : p).replace(/[^\d]/g, "")) || 14;
+  const today = () => iso(new Date());
+
+  function usageRows() {
+    return [...usage.entries()].map(([k, v]) => {
+      const i = k.indexOf("|");
+      return { chat_id: Number(k.slice(0, i)), day: k.slice(i + 1), count: v };
+    });
+  }
+
   function prepare(sql) {
     let params = [];
     const api = {
@@ -48,16 +60,28 @@ function fakeDB() {
         const s = sql;
         if (/^SELECT 1 AS x FROM channels/i.test(s)) { need("channels");
           return channels.has(params[0]) ? { x: 1 } : null; }
-        if (/FROM channels WHERE chat_id/i.test(s)) { need("channels");
+        if (/FROM channels WHERE chat_id = \?/i.test(s)) { need("channels");
           const r = channels.get(params[0]); return r ? { ...r } : null; }
+        if (/COUNT\(\*\) AS n FROM channels/i.test(s)) { need("channels");
+          return { n: [...channels.keys()].filter(k => Number(k) !== 0).length }; }
         if (/COUNT\(\*\) AS total/i.test(s)) { need("jobs");
-          const rows = jobs.filter(j => j.chat_id === params[0]);
+          const rows = /chat_id = \?/.test(s)
+            ? jobs.filter(j => Number(j.chat_id) === Number(params[0]))
+            : jobs;
           return {
             total: rows.length,
             done: rows.filter(j => j.status === "done").length,
             failed: rows.filter(j => j.status === "failed").length,
           };
         }
+        if (/COALESCE\(SUM\(count\), 0\) AS n FROM usage_daily/i.test(s)) { need("usage_daily");
+          let rows = usageRows().filter(r => r.day === today());
+          if (/chat_id = \?/.test(s)) rows = rows.filter(x => Number(x.chat_id) === Number(params[0]));
+          return { n: rows.reduce((a, b) => a + b.count, 0) }; }
+        if (/COALESCE\(count, 0\) AS n FROM usage_daily/i.test(s)) { need("usage_daily");
+          const r = usageRows().find(x =>
+            Number(x.chat_id) === Number(params[0]) && x.day === today());
+          return { n: r ? r.count : 0 }; }
         if (/SELECT 1 FROM (\w+)/i.test(s)) { need(s.match(/SELECT 1 FROM (\w+)/i)[1].toLowerCase()); return { 1: 1 }; }
         if (/^SELECT 1$/i.test(s.trim())) return { 1: 1 };
         if (/SELECT COUNT\(\*\) AS n FROM updates/i.test(s)) { need("updates"); return { n: updates.size }; }
@@ -65,16 +89,33 @@ function fakeDB() {
       },
       async all() {
         const s = sql;
+        if (/FROM channels WHERE chat_id <> 0/i.test(s)) { need("channels");
+          let rows = [...channels.values()]
+            .filter(r => Number(r.chat_id) !== 0)
+            .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")));
+          if (/LIMIT \?/i.test(s)) rows = rows.slice(params[1], params[1] + params[0]);
+          return { results: rows.map(r => ({ ...r })) }; }
+        if (/FROM jobs GROUP BY chat_id/i.test(s)) { need("jobs");
+          const m = new Map();
+          for (const j of jobs) {
+            const k = Number(j.chat_id);
+            const cur = m.get(k) || { chat_id: k, done: 0, failed: 0 };
+            if (j.status === "done") cur.done++;
+            if (j.status === "failed") cur.failed++;
+            m.set(k, cur);
+          }
+          return { results: [...m.values()] }; }
         if (/FROM usage_daily/i.test(s)) { need("usage_daily");
-          return { results: [...usage.entries()]
-            .filter(([k]) => k.startsWith(params[0] + "|"))
-            .map(([k, v]) => ({ day: k.split("|")[1], count: v })) };
-        }
+          const hasChat = /chat_id = \?/.test(s);
+          const chat = hasChat ? Number(params[0]) : null;
+          const min = daysAgo(backFrom(params[hasChat ? 1 : 0]));
+          return { results: usageRows()
+            .filter(r => (chat === null || r.chat_id === chat) && r.day >= min) }; }
         if (/FROM jobs/i.test(s)) { need("jobs");
-          return { results: jobs.filter(j => j.chat_id === params[0])
-            .slice(0, 12)
-            .map(j => ({ ...j })) };
-        }
+          const hasChat = /chat_id = \?/.test(s);
+          const chat = hasChat ? Number(params[0]) : null;
+          const rows = jobs.filter(j => chat === null || Number(j.chat_id) === chat);
+          return { results: rows.slice(0, 12).map(j => ({ ...j })) }; }
         throw new Error("UNMOCKED all(): " + s.replace(/\s+/g, " ").slice(0, 120));
       },
       async run() {
@@ -96,6 +137,9 @@ function fakeDB() {
           channels.set(row.chat_id, row);
           return { success: true };
         }
+        if (/DELETE FROM channels/i.test(s)) { need("channels");
+          channels.delete(params[0]);
+          return { success: true }; }
         if (/INSERT INTO jobs/i.test(s)) { need("jobs");
           const [id, chat_id, message_id, status, engine, mode] = params;
           const ex = jobs.find(j => j.id === id);
@@ -115,7 +159,7 @@ function fakeDB() {
     };
     return api;
   }
-  return { prepare, _channels: channels, _jobs: jobs, _tables: tables };
+  return { prepare, _channels: channels, _jobs: jobs, _tables: tables, _usage: usage };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -504,6 +548,205 @@ async function run() {
       JSON.stringify(j2.verdict));
     report("کاراکترها گزارش شد", Array.isArray(j2.vars.ADMIN_IDS_codes),
       JSON.stringify(j2.vars.ADMIN_IDS_codes));
+  }
+
+  // ── ۲۳..۳۰ — دامنه‌ی تنظیمات، داشبورد مدیر، سطح دسترسی کانال ──
+
+  // ۲۳ — تنظیماتِ پیام خصوصی باید «سراسری» (chat_id=0) شود، نه ردیفِ شما
+  log("h", "23) private /settings → GLOBAL row (0), not the user's row");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 23, message: { message_id: 23,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/settings" } }, env);
+    await webhook({ update_id: 24, callback_query: { id: "cb23",
+      from: { id: OWNER }, data: "cfg:voice:fa-dilara",
+      message: { message_id: 230, chat: { id: OWNER, type: "private" }, text: "panel" } } }, env);
+    const g = env.DB._channels.get(0);
+    report("ردیف سراسری ساخته شد", !!g, JSON.stringify([...env.DB._channels.keys()]));
+    report("صدا در سراسری fa-dilara", g && g.voice_id === "fa-dilara", JSON.stringify(g && g.voice_id));
+    report("زیر آیدی شما ردیفی نیست", !env.DB._channels.has(OWNER),
+      JSON.stringify([...env.DB._channels.keys()]));
+    const kb = tgCalls.filter(c => c.body.reply_markup).pop();
+    const flat = kb ? JSON.stringify(kb.body.reply_markup) : "";
+    report("پنل «تنظیمات سراسری» می‌گوید", (latestText() || "").includes("تنظیمات سراسری"),
+      (latestText() || "none").slice(0, 80));
+    report("دکمه‌ی بازگشت به سراسری ندارد", !flat.includes("cfg:reset"), flat.slice(0, 200));
+  }
+
+  // ۲۴ — پست کانالِ بدون ردیف اختصاصی، از تنظیمات سراسری ارث می‌برد
+  log("h", "24) channel post inherits GLOBAL settings (voice applied)");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 25, callback_query: { id: "cb24",
+      from: { id: OWNER }, data: "cfg:voice:fa-dilara",
+      message: { message_id: 250, chat: { id: OWNER, type: "private" }, text: "panel" } } }, env);
+    await webhook({ update_id: 26, channel_post: { message_id: 260,
+      chat: CHANNEL, from: { id: 222222 }, text: "سلام این پست باید با صدای زن خوانده شود" } }, env);
+    const m = env.JOBS.sent[0];
+    report("پست به صف رفت", env.JOBS.sent.length === 1, env.JOBS.sent.length);
+    report("تنظیماتِ صف voice_id=fa-dilara",
+      m && m.settings && m.settings.voice_id === "fa-dilara",
+      JSON.stringify(m && m.settings));
+    report("chat_id کانال حفظ شده", m && m.settings.chat_id === CHANNEL.id,
+      JSON.stringify(m && m.settings && m.settings.chat_id));
+    report("فیلد داخلی scope به صف نرفته",
+      m && m.settings && !("scope" in m.settings), JSON.stringify(m && m.settings));
+  }
+
+  // ۲۵ — سریِ کانال روی تنظیمات سراسری برنده است
+  log("h", "25) channel override wins over GLOBAL");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 27, callback_query: { id: "cb25a",
+      from: { id: OWNER }, data: "cfg:voice:fa-dilara",
+      message: { message_id: 270, chat: { id: OWNER, type: "private" }, text: "panel" } } }, env);
+    await webhook({ update_id: 28, callback_query: { id: "cb25b",
+      from: { id: 222222 }, data: "cfg:voice:fa-farid",
+      message: { message_id: 271, chat: CHANNEL, text: "panel" } } }, env);
+    await webhook({ update_id: 29, channel_post: { message_id: 280,
+      chat: CHANNEL, from: { id: 222222 }, text: "پست دوم" } }, env);
+    const m = env.JOBS.sent[0];
+    report("صدا = fa-farid (سری کانال)", m && m.settings.voice_id === "fa-farid",
+      JSON.stringify(m && m.settings.voice_id));
+    const p = tgCalls.filter(c => c.body.reply_markup).pop();
+    const txt = p ? p.body.text : "";
+    report("پنل می‌گوید دامنه همین کانال", txt.includes("همین کانال/گروه"), txt.slice(0, 100));
+    report("سری‌ها نام‌برده شده‌اند", txt.includes("سری‌های اختصاصی"), txt.slice(0, 200));
+    report("دکمه‌ی بازگشت به سراسری دارد",
+      JSON.stringify(p.body.reply_markup).includes("cfg:reset"), "no reset btn");
+  }
+
+  // ۲۶ — دکمه‌ی «بازگشت به تنظیمات سراسری»
+  log("h", "26) cfg:reset → channel falls back to GLOBAL");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 30, callback_query: { id: "cb26a",
+      from: { id: OWNER }, data: "cfg:voice:fa-dilara",
+      message: { message_id: 300, chat: { id: OWNER, type: "private" }, text: "panel" } } }, env);
+    await webhook({ update_id: 31, callback_query: { id: "cb26b",
+      from: { id: 222222 }, data: "cfg:voice:fa-farid",
+      message: { message_id: 301, chat: CHANNEL, text: "panel" } } }, env);
+    await webhook({ update_id: 32, callback_query: { id: "cb26c",
+      from: { id: 222222 }, data: "cfg:reset",
+      message: { message_id: 302, chat: CHANNEL, text: "panel" } } }, env);
+    report("ردیف کانال پاک شد", !env.DB._channels.has(CHANNEL.id),
+      JSON.stringify([...env.DB._channels.keys()]));
+    const t = latestText();
+    report("پنل برگشت به سراسری", (t || "").includes("تنظیمات سراسری"), (t || "none").slice(0, 80));
+    await webhook({ update_id: 33, channel_post: { message_id: 310,
+      chat: CHANNEL, from: { id: 222222 }, text: "پست سوم" } }, env);
+    const m = env.JOBS.sent[0];
+    report("دوباره از سراسری خوانده شد", m && m.settings.voice_id === "fa-dilara",
+      JSON.stringify(m && m.settings.voice_id));
+  }
+
+  // ۲۷ — /admin فقط برای مالک؛ لیست کانال‌ها + مصرف امروز
+  log("h", "27) /admin — owner dashboard with usage");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 34, message: { message_id: 34,
+      chat: privateOf(555), from: { id: 555 }, text: "/admin" } }, env);
+    report("کاربر عادی رد شد", (latestText() || "").includes("دسترسی محدود"),
+      (latestText() || "none").slice(0, 60));
+    resetTraffic();
+    // کانال + آمار نمونه
+    await webhook({ update_id: 35, callback_query: { id: "cb27",
+      from: { id: 222222 }, data: "cfg:mode:voice",
+      message: { message_id: 350, chat: CHANNEL, text: "panel" } } }, env);
+    env.DB._jobs.push({ id: "j1", chat_id: CHANNEL.id, message_id: 1, status: "done",
+      mode: "voice", chars: 120, seconds: 1.2, created_at: "2026-12-07 01:00:00" });
+    env.DB._jobs.push({ id: "j2", chat_id: CHANNEL.id, message_id: 2, status: "failed",
+      mode: "voice", chars: 90, error: "boom", created_at: "2026-12-07 01:05:00" });
+    env.DB._usage.set(`${CHANNEL.id}|${new Date().toISOString().slice(0, 10)}`, 7);
+    resetTraffic();
+    await webhook({ update_id: 36, message: { message_id: 36,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/admin" } }, env);
+    const t = latestText();
+    report("داشبورد آمد", (t || "").includes("داشبورد مدیر"), (t || "none").slice(0, 80));
+    report("تعداد کانال‌ها", (t || "").includes("کانال‌ها و گروه‌ها: 1"), (t || "").slice(0, 200));
+    report("تولید امروز نشان داده شد", (t || "").includes("تولید امروز (همه‌ی کانال‌ها): 7"),
+      (t || "").slice(0, 300));
+    report("موفق/ناموفق", (t || "").includes("✅ تبدیل موفق: 1") &&
+      (t || "").includes("ناموفق: 1"), (t || "").slice(0, 300));
+    report("ردیف کانال در لیست", (t || "").includes("کانال تست"), (t || "").slice(0, 400));
+    const kb = tgCalls.filter(c => c.body.reply_markup).pop();
+    report("دکمه‌ی باز کردن کانال", kb &&
+      JSON.stringify(kb.body.reply_markup).includes("cfg:admin:open:"), "no open btn");
+  }
+
+  // ۲۸ — دکمه‌های مدیریتی: روشن/خاموش + سقف روزانه + جزئیات
+  log("h", "28) admin buttons: toggle / limit / open / denied-for-stranger");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 37, callback_query: { id: "cb28a",
+      from: { id: 222222 }, data: "cfg:mode:voice",
+      message: { message_id: 370, chat: CHANNEL, text: "panel" } } }, env);
+    resetTraffic();
+    await webhook({ update_id: 38, callback_query: { id: "cb28b",
+      from: { id: OWNER }, data: `cfg:admin:toggle:${CHANNEL.id}`,
+      message: { message_id: 371, chat: { id: OWNER, type: "private" }, text: "dash" } } }, env);
+    let row = env.DB._channels.get(CHANNEL.id);
+    report("کانال غیرفعال شد", row && Number(row.enabled) === 0, JSON.stringify(row && row.enabled));
+
+    await webhook({ update_id: 39, callback_query: { id: "cb28c",
+      from: { id: OWNER }, data: `cfg:admin:limit:${CHANNEL.id}:30`,
+      message: { message_id: 372, chat: { id: OWNER, type: "private" }, text: "dash" } } }, env);
+    row = env.DB._channels.get(CHANNEL.id);
+    report("سقف روزانه 30 شد", row && Number(row.daily_limit) === 30,
+      JSON.stringify(row && row.daily_limit));
+    report("جزئیات سقف را نشان داد", (latestText() || "").includes("سقف روزانه: 30/روز"),
+      (latestText() || "none").slice(0, 300));
+
+    await webhook({ update_id: 40, callback_query: { id: "cb28d",
+      from: { id: OWNER }, data: `cfg:admin:open:${CHANNEL.id}`,
+      message: { message_id: 373, chat: { id: OWNER, type: "private" }, text: "dash" } } }, env);
+    const t = latestText();
+    report("جزئیات کانال آمد", (t || "").includes("کانال: کانال تست"), (t || "none").slice(0, 120));
+    report("نام کانال در متن", (t || "").includes("کانال تست"), (t || "").slice(0, 200));
+
+    resetTraffic();
+    await webhook({ update_id: 41, callback_query: { id: "cb28e",
+      from: { id: 999 }, data: `cfg:admin:toggle:${CHANNEL.id}`,
+      message: { message_id: 374, chat: { id: OWNER, type: "private" }, text: "dash" } } }, env);
+    const cb = tgCalls.find(c => c.method === "answerCallbackQuery");
+    report("نامجاز رد شد", cb && cb.body.show_alert === true, JSON.stringify(cb && cb.body));
+    row = env.DB._channels.get(CHANNEL.id);
+    report("دست نخورد", row && Number(row.enabled) === 0, JSON.stringify(row));
+  }
+
+  // ۲۹ — /stats و /jobs مالک در خصوصی → همه‌ی کانال‌ها
+  log("h", "29) owner /stats in private aggregates ALL channels");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 42, callback_query: { id: "cb29",
+      from: { id: 222222 }, data: "cfg:mode:voice",
+      message: { message_id: 420, chat: CHANNEL, text: "panel" } } }, env);
+    env.DB._jobs.push({ id: "j9", chat_id: CHANNEL.id, status: "done",
+      mode: "voice", chars: 300, created_at: "2026-12-07 02:00:00" });
+    resetTraffic();
+    await webhook({ update_id: 43, message: { message_id: 43,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/stats" } }, env);
+    const t = latestText();
+    report("دامنه: همه‌ی کانال‌ها", (t || "").includes("همه‌ی کانال‌ها"), (t || "none").slice(0, 120));
+    report("موفق 1", (t || "").includes("کل تبدیل موفق: 1"), (t || "").slice(0, 200));
+    resetTraffic();
+    await webhook({ update_id: 44, message: { message_id: 44,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/jobs" } }, env);
+    const t2 = latestText();
+    report("لاگ همه‌ی کانال‌ها", (t2 || "").includes("همه‌ی کانال‌ها"), (t2 || "none").slice(0, 120));
+    report("عنوان کانال کنار لاگ", (t2 || "").includes("کانال تست"), (t2 || "").slice(0, 300));
+  }
+
+  // ۳۰ — پنل در کانال: دامنه‌ی درست + دکمه‌های کامل
+  log("h", "30) channel panel shows scope + full buttons");
+  { const env = fresh(); resetTraffic();
+    await webhook({ update_id: 45, message: { message_id: 45,
+      chat: CHANNEL, from: { id: 222222 }, text: "/settings" } }, env);
+    const kb = tgCalls.filter(c => c.body.reply_markup).pop();
+    const raw = kb ? JSON.stringify(kb.body.reply_markup) : "";
+    const t = latestText() || "";
+    report("دامنه‌ی کانال", t.includes("همین کانال/گروه"), t.slice(0, 200));
+    report("دکمه‌ی mode", raw.includes("cfg:mode:open"), raw.slice(0, 160));
+    report("دکمه‌ی voice", raw.includes("cfg:voice:open"), raw.slice(0, 160));
+    report("دکمه‌ی summarize", raw.includes("cfg:toggle:summarize"), raw.slice(0, 160));
+    report("دکمه‌ی music", raw.includes("cfg:toggle:music"), raw.slice(0, 160));
+    report("دکمه‌ی edit", raw.includes("cfg:toggle:edit_updates"), raw.slice(0, 160));
+    report("دکمه‌ی enabled", raw.includes("cfg:toggle:enabled"), raw.slice(0, 160));
+    report("دکمه‌ی بازگشت به سراسری", raw.includes("cfg:reset"), raw.slice(0, 200));
+    report("دکمه‌ی بستن", raw.includes("cfg:close"), raw.slice(0, 200));
   }
 
   log("h", `traffic: telegram=${tgCalls.length} github=${ghCalls.length}`);
