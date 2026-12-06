@@ -29,11 +29,16 @@ function fakeDB() {
   const jobs = [];
   const updates = new Set();
   const usage = new Map();
+  const tables = new Set();      // ⚠️ هیچ جدولی از اول وجود ندارد
 
   const DEF = {
     mode: "voice", voice_id: "auto", summarize: 0, music: 0,
     edit_updates: 1, daily_limit: 0, translate: 0, enabled: 1,
   };
+
+  function need(t) {
+    if (!tables.has(t)) throw new Error(`no such table: ${t}`);
+  }
 
   function prepare(sql) {
     let params = [];
@@ -41,14 +46,11 @@ function fakeDB() {
       bind(...p) { params = p; return api; },
       async first() {
         const s = sql;
-        if (/^SELECT 1 AS x FROM channels/i.test(s)) {
-          return channels.has(params[0]) ? { x: 1 } : null;
-        }
-        if (/FROM channels WHERE chat_id/i.test(s)) {
-          const r = channels.get(params[0]);
-          return r ? { ...r } : null;
-        }
-        if (/COUNT\(\*\) AS total/i.test(s)) {
+        if (/^SELECT 1 AS x FROM channels/i.test(s)) { need("channels");
+          return channels.has(params[0]) ? { x: 1 } : null; }
+        if (/FROM channels WHERE chat_id/i.test(s)) { need("channels");
+          const r = channels.get(params[0]); return r ? { ...r } : null; }
+        if (/COUNT\(\*\) AS total/i.test(s)) { need("jobs");
           const rows = jobs.filter(j => j.chat_id === params[0]);
           return {
             total: rows.length,
@@ -56,19 +58,19 @@ function fakeDB() {
             failed: rows.filter(j => j.status === "failed").length,
           };
         }
-        if (/SELECT 1 FROM/i.test(s)) return { 1: 1 };
+        if (/SELECT 1 FROM (\w+)/i.test(s)) { need(s.match(/SELECT 1 FROM (\w+)/i)[1].toLowerCase()); return { 1: 1 }; }
         if (/^SELECT 1$/i.test(s.trim())) return { 1: 1 };
-        if (/SELECT COUNT\(\*\) AS n FROM updates/i.test(s)) return { n: updates.size };
+        if (/SELECT COUNT\(\*\) AS n FROM updates/i.test(s)) { need("updates"); return { n: updates.size }; }
         throw new Error("UNMOCKED first(): " + s.replace(/\s+/g, " ").slice(0, 120));
       },
       async all() {
         const s = sql;
-        if (/FROM usage_daily/i.test(s)) {
+        if (/FROM usage_daily/i.test(s)) { need("usage_daily");
           return { results: [...usage.entries()]
             .filter(([k]) => k.startsWith(params[0] + "|"))
             .map(([k, v]) => ({ day: k.split("|")[1], count: v })) };
         }
-        if (/FROM jobs/i.test(s)) {
+        if (/FROM jobs/i.test(s)) { need("jobs");
           return { results: jobs.filter(j => j.chat_id === params[0])
             .slice(0, 12)
             .map(j => ({ ...j })) };
@@ -77,25 +79,24 @@ function fakeDB() {
       },
       async run() {
         const s = sql;
-        if (/INSERT OR IGNORE INTO updates/i.test(s)) { updates.add(params[0]); return { success: true }; }
-        if (/INSERT INTO channels/i.test(s)) {
+        const mk = s.match(/CREATE TABLE IF NOT EXISTS (\w+)/i);
+        if (mk) { tables.add(mk[1].toLowerCase()); return { success: true }; }
+        if (/CREATE INDEX IF NOT EXISTS/i.test(s)) return { success: true };
+        if (/INSERT OR IGNORE INTO updates/i.test(s)) { need("updates"); updates.add(params[0]); return { success: true }; }
+        if (/INSERT INTO channels/i.test(s)) { need("channels");
           const row = { chat_id: params[0], username: params[1], title: params[2], added_by: params[3], ...DEF };
-          const keys = Object.keys(DEF);
-          keys.forEach((k, i) => row[k] = params[4 + i]);
+          Object.keys(DEF).forEach((k, i) => row[k] = params[4 + i]);
           channels.set(row.chat_id, row);
           return { success: true };
         }
-        if (/UPDATE channels SET/i.test(s)) {
+        if (/UPDATE channels SET/i.test(s)) { need("channels");
           const row = channels.get(params[params.length - 1]) || { chat_id: params[params.length - 1], ...DEF };
-          const sets = s.replace(/^[\s\S]*SET/i, "").split(",")[0];
-          void sets;
-          // پارامترها به ترتیبِ SET ها + chat_id آخر
           const cols = [...s.matchAll(/(\w+) = \?/g)].map(m => m[1]);
           cols.forEach((c, i) => { if (c in row || c in DEF) row[c] = params[i]; });
           channels.set(row.chat_id, row);
           return { success: true };
         }
-        if (/INSERT INTO jobs/i.test(s)) {
+        if (/INSERT INTO jobs/i.test(s)) { need("jobs");
           const [id, chat_id, message_id, status, engine, mode] = params;
           const ex = jobs.find(j => j.id === id);
           if (ex) Object.assign(ex, { status, engine, mode });
@@ -104,18 +105,17 @@ function fakeDB() {
             created_at: "2026-12-06 01:00:00", finished_at: "2026-12-06 01:00:05" });
           return { success: true };
         }
-        if (/INSERT INTO usage_daily/i.test(s)) {
+        if (/INSERT INTO usage_daily/i.test(s)) { need("usage_daily");
           const key = `${params[0]}|${params[1]}`;
           usage.set(key, (usage.get(key) || 0) + 1);
           return { success: true };
         }
-        if (/^CREATE TABLE|^CREATE INDEX/i.test(s)) return { success: true };
         throw new Error("UNMOCKED run(): " + s.replace(/\s+/g, " ").slice(0, 120));
       },
     };
     return api;
   }
-  return { prepare, _channels: channels, _jobs: jobs };
+  return { prepare, _channels: channels, _jobs: jobs, _tables: tables };
 }
 
 // ─────────────────────────────────────────────────────────────
@@ -383,6 +383,9 @@ async function run() {
     const row = env.DB._channels.get(CHANNEL.id);
     report("mode ذخیره شد", row && row.mode === "video", JSON.stringify(row && row.mode));
     report("پاسخ داده شد", !!latestText(), "no reply");
+    report("جدول‌ها خودکار ساخته شدند",
+      env.DB._tables.has("channels") && env.DB._tables.has("updates"),
+      [...env.DB._tables].join(","));
   }
 
   // ۱۳ — بدون TELEGRAM_BOT_TOKEN: /start نباید به ویس تبدیل شود
@@ -412,6 +415,11 @@ async function run() {
     report("D1 متصل", j.d1 === "✅ متصل", j.d1);
     report("TELEGRAM_BOT_TOKEN دیده می‌شود", j.secrets && j.secrets.TELEGRAM_BOT_TOKEN === true,
       JSON.stringify(j.secrets));
+    report("owners_detected گزارش شد",
+      Array.isArray(j.vars && j.vars.owners_detected) && j.vars.owners_detected.includes(String(OWNER)),
+      JSON.stringify(j.vars && j.vars.owners_detected));
+    report("همه‌ی جدول‌ها ✅ بعد از auto-fix",
+      j.tables && Object.values(j.tables).every(v => v === "✅"), JSON.stringify(j.tables));
   }
 
   // ۱۶ — صف مصرف‌کننده: نباید GitHub را صدا بزند وقتی دستور است

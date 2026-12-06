@@ -22,7 +22,7 @@
  */
 
 // پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
-const VERSION = "2026-12-06.3";
+const VERSION = "2026-12-06.4";
 
 const DEFAULTS = {
   mode: "voice",
@@ -863,6 +863,9 @@ async function onWebhook(request, env) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
 
+  // اگر جدول D1 نبود، همین‌جا می‌سازیم تا ریکوست‌ها 500 نشوند
+  await ensureSchema(env);
+
   let update;
   try {
     update = await request.json();
@@ -1045,6 +1048,43 @@ const MIGRATE_SQL = [
      PRIMARY KEY (chat_id, day))`,
 ];
 
+/**
+ * 🛠 ساخت خودکار جدول‌ها — اگر جدولی نبود، همین‌جا ساخته می‌شود.
+ * (دیگر لازم نیست schema.sql را دستی paste کنید؛ با هر ریکوست خودش را تعمیر می‌کند)
+ * یادداشت: وضعیت به «خودِ شیء D1» گره خورده، نه به یک فلگ سراسری.
+ */
+let schemaCheckedFor = null;
+
+async function ensureSchema(env) {
+  if (!env.DB || schemaCheckedFor === env.DB) return;
+
+  try {
+    await env.DB.prepare("SELECT 1 FROM channels LIMIT 1").first();
+    schemaCheckedFor = env.DB; // جدول‌ها سالم‌اند
+    return;
+  } catch {
+    /* جدول نیست → می‌سازیم */
+  }
+
+  console.warn("⚠️ جدول D1 نبود — در حال ساخت خودکار...");
+  for (const sql of MIGRATE_SQL) {
+    try {
+      await env.DB.prepare(sql).run();
+    } catch (e) {
+      console.error("migrate:", e);
+    }
+  }
+  schemaCheckedFor = env.DB;
+
+  try {
+    await env.DB.prepare("SELECT 1 FROM channels LIMIT 1").first();
+    console.warn("✅ جدول‌ها ساخته شدند");
+  } catch (e) {
+    console.error("❌ ساخت جدول ناموفق:", e);
+    schemaCheckedFor = null; // دفعه‌ی بعد دوباره تلاش کن
+  }
+}
+
 async function runMigrate(request, env) {
   const url = new URL(request.url);
   const key = url.searchParams.get("key") || "";
@@ -1089,6 +1129,9 @@ async function debugInfo(request, env) {
     return json({ ok: false, error: "unauthorized" }, 401);
   }
 
+  // اگر جدول نبود، همین‌جا هم می‌سازیم تا گزارش درست باشد
+  await ensureSchema(env);
+
   const out = {
     ok: true,
     version: VERSION,
@@ -1104,7 +1147,8 @@ async function debugInfo(request, env) {
     vars: {
       GITHUB_REPO: env.GITHUB_REPO || "(خالی ❌)",
       GITHUB_EVENT: env.GITHUB_EVENT || "(پیش‌فرض: voicify-post)",
-      ADMIN_IDS: env.ADMIN_IDS || "(خالی ⚠️)",
+      ADMIN_IDS: env.ADMIN_IDS ?? "(این Variable اصلاً وجود ندارد)",
+      owners_detected: ownersOf(env), // آیدی‌هایی که ورکر «مدیر ارشد» می‌داند
       GUEST_TTS: env.GUEST_TTS ?? "1 (پیش‌فرض)",
       SERVICE_URL: env.SERVICE_URL || "(خالی — طبیعی است)",
     },
@@ -1155,18 +1199,30 @@ async function debugInfo(request, env) {
         `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getWebhookInfo`
       );
       const j = await r.json();
+      const ts = (v) =>
+        v ? new Date(Number(v) * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC" : null;
       out.telegram_webhook = j.ok
         ? {
             url: j.result.url || "(هیچ وب‌هوکی ثبت نشده ❌)",
             pending: j.result.pending_update_count,
             last_error: j.result.last_error_message || "(بدون خطا ✅)",
+            last_error_date: ts(j.result.last_error_date),
+            last_success_date: ts(j.result.last_update_date),
           }
         : j;
       if (j.ok) {
         if (!j.result.url) {
           out.verdict.push("❌ هیچ وب‌هوکی ثبت نشده → تلگرام اصلاً به ورکر نمی‌فرستد");
         } else if (j.result.last_error_message) {
-          out.verdict.push("❌ آخرین خطای وب‌هوک تلگرام: " + j.result.last_error_message);
+          const fresh =
+            j.result.last_error_date &&
+            Date.now() / 1000 - Number(j.result.last_error_date) < 600;
+          out.verdict.push(
+            (fresh ? "❌ " : "⚠️ (خطای قدیمی) ") +
+              "آخرین خطای وب‌هوک تلگرام: " +
+              j.result.last_error_message +
+              (j.result.last_error_date ? `  @${ts(j.result.last_error_date)}` : "")
+          );
         }
         if (j.result.pending_update_count > 10) {
           out.verdict.push(
@@ -1242,12 +1298,19 @@ async function debugInfo(request, env) {
   }
   if (!env.DB) out.verdict.push("❌ BINDING با نام DB وجود ندارد");
   if (!env.JOBS) out.verdict.push("❌ BINDING با نام JOBS وجود ندارد");
-  if (!String(env.ADMIN_IDS || "").trim()) {
-    out.verdict.push("⚠️ Variable با نام ADMIN_IDS خالی است → هیچ‌کس «مدیر ارشد» نیست");
+  if (!ownersOf(env).length) {
+    out.verdict.push(
+      "❌ Variable با نام ADMIN_IDS خالی است → هیچ‌کس «مدیر ارشد» نیست و " +
+        "دکمه‌های تنظیمات پاسخ 🔒 می‌دهند. مقدار: آیدی عددی خودتان (مثلاً 123456789)"
+    );
   }
   if (out.tables) {
     for (const [t, st] of Object.entries(out.tables)) {
-      if (st !== "✅") out.verdict.push(`❌ جدول ${t} ساخته نشده → /migrate را باز کن`);
+      if (st !== "✅") {
+        out.verdict.push(
+          `❌ جدول ${t} ساخته نشد (ساخت خودکار هم نگرفت) → /migrate?key=... را باز کن`
+        );
+      }
     }
   }
   if (!out.verdict.length) out.verdict.push("✅ همه‌ی قطعات پایه سالم است");
@@ -1276,6 +1339,8 @@ export default {
       }
 
       if (verifyHeader(request, env, "INTERNAL_TOKEN")) {
+        await ensureSchema(env);
+
         if (request.method === "POST" && url.pathname === "/internal/reports") {
           await reportJob(env, await request.json());
           return json({ ok: true });
