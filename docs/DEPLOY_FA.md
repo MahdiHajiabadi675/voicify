@@ -381,6 +381,7 @@ https://YOUR_WORKER.workers.dev/debug?key=YOUR_INTERNAL_TOKEN
 | **هیچ دستوری جواب نمی‌دهد** | اول `/healthz` (نسخه) بعد `/debug` (verdict) — معمولاً `TELEGRAM_BOT_TOKEN` جا مانده |
 | ویدیو متن فارسی ندارد | فونت وزیرمتن در `assets/fonts` نیست → workflow خودش `scripts/get_font.py` را اجرا می‌کند (با کش)؛ دستی: `python scripts/get_font.py` |
 | **دو ویس تکراری** از هر پست | نسخه‌ی ورکر قدیمی است → `healthz` را چک کن؛ سپس `/debug` → `channel_overrides` را ببین و در پنل سراسری `🧹 برگرداندن N کانال به سراسری` را بزن |
+| ویدیو خطا می‌دهد: `flush of closed file` | باگ کد روی Python 3.12 اکشن‌ها (بستن stdin و بعد `communicate()`) — از این نسخه رفع شده؛ کافی است کد جدید اجرا شود |
 | `🎵 موسیقی` هیچ اثری ندارد | `assets/music/*.mp3` در مخزن هست؟ + `MUSIC_VOLUME` خیلی کم نیست؟ |
 | تبدیل شکست خورد و هیچ پیامی ندیدید | خطا برای اولین آیدیِ `ADMIN_IDS` هم فرستاده می‌شود؛ در Actions هم لاگ `❌ تبدیل پست ناموفق` هست |
 | اجرای schedule در گیت‌هاب خاکستری است | مخزن ۶۰ روز بی‌کار بوده → یک commit بزنید |

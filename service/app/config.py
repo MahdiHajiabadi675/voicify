@@ -82,7 +82,16 @@ class Config:
 
 
 def _path(value: str | None, default: str) -> Path:
-    return Path(value).expanduser() if value and value.strip() else Path(default)
+    if value and value.strip():
+        return Path(value).expanduser()
+    p = Path(default)
+    # پیش‌فرض‌ها نسبی‌اند (مثلاً ./assets/music) و به CWD بستگی دارند؛
+    # اگر از پوشه‌ی کاری پیدا نشدند، نسبت به ریشه‌ی مخزن ساخته می‌شوند
+    # تا موسیقی/فونت از هر مسیری (تست محلی، Actions) در دسترس باشند.
+    root = Path(__file__).resolve().parents[2]
+    if not p.is_absolute() and not p.exists() and (root / p).exists():
+        return root / p
+    return p
 
 
 def _ids(value: str | None) -> set[int]:

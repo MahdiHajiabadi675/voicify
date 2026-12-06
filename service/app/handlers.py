@@ -5,6 +5,7 @@ from __future__ import annotations
 import shutil
 import tempfile
 import time
+import traceback
 from pathlib import Path
 from typing import Any
 
@@ -49,6 +50,12 @@ def _tg() -> Telegram:
     if TG is None:
         raise RuntimeError("Telegram client تنظیم نشده است")
     return TG
+
+
+def _last_lines(text: str, n: int) -> str:
+    """چند خط آخر traceback — دقیقاً همان جایی که خطا افتاده است."""
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    return "\n".join(lines[-n:])
 
 
 async def _notify_owner(text: str) -> None:
@@ -342,10 +349,13 @@ async def handle_post(payload: dict[str, Any]) -> None:
         print(f"[post] ❌ شکست کانال {chat_id} پست {message_id}: {exc}")
         # به مالک اطلاع بده تا لازم نباشد دنبال خطا در Actions بگردد
         # (مخصوصاً برای حالت ویدیو که اگر رندر شکست بخورد، چیزی ارسال نمی‌شود)
+        tb = "".join(traceback.format_exception(exc)).strip()
+        tb = _last_lines(tb, 6)
         await _notify_owner(
             f"❌ تبدیل پست ناموفق شد\n"
             f"کانال: {chat_id} · پست: {message_id} · حالت: {mode}\n"
-            f"خطا: {str(exc)[:300]}"
+            f"خطا: {type(exc).__name__}: {str(exc)[:400]}\n\n"
+            f"محل خطا:\n{tb[:900]}"
         )
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

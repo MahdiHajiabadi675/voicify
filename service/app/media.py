@@ -540,22 +540,50 @@ async def make_karaoke_video(
         return rendered[active]
 
     def _feed() -> tuple[int, str]:
-        """تغذیه‌ی ffmpeg در یک thread جدا — بدون هزینه‌ی لوله‌ی asyncio."""
+        """تغذیه‌ی ffmpeg در یک thread جدا — بدون هزینه‌ی لوله‌ی asyncio.
+
+        ⚠️ ریشه‌ی خطای «flush of closed file» (فقط روی GitHub Actions):
+        این تابع قبلاً بعد از بستنِ stdin، متد ``communicate()`` را صدا
+        می‌زد. در Python ≤ 3.12 متد ``communicate()`` اول روی stdin فراخوانی
+        ``flush()`` می‌کند و فقط ``BrokenPipeError`` را می‌گیرد → روی لوله‌ی
+        بسته، ``ValueError: flush of closed file`` می‌پرد و کل تبدیل ویدیو
+        می‌شکست. (گاردِ ValueError تازه در 3.13+ اضافه شده؛ اکشن‌ها 3.12 هستند.)
+
+        ✅ راه‌حل: اینجا اصلاً از communicate() استفاده نمی‌کنیم؛ stdin را
+        می‌بندیم، مستقیم stderr را می‌خوانیم و بعد wait() می‌کنیم.
+        """
         proc = subprocess.Popen(
             cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE
         )
+        write_error: BaseException | None = None
         try:
             for f in range(n_frames):
                 data = frame_bytes(active_of[f])
                 for off in range(0, len(data), CHUNK):
                     proc.stdin.write(data[off:off + CHUNK])  # type: ignore[union-attr]
-            proc.stdin.close()  # type: ignore[union-attr]
-        except Exception:
+        except (BrokenPipeError, OSError) as exc:
+            # ffmpeg زودتر از ما مرد (مثلاً کدکی در دسترس نیست) → علت را
+            # از stderr می‌گیریم تا پیام خطای واقعی به کاربر برسد.
+            write_error = exc
+        except BaseException:
             proc.kill()
             proc.wait()
             raise
-        _, err = proc.communicate()
-        return proc.returncode, (err or b"").decode(errors="ignore")
+        finally:
+            try:
+                proc.stdin.close()  # type: ignore[union-attr]
+            except (BrokenPipeError, OSError):
+                pass  # لوله قبلاً بسته شده — مهم نیست
+
+        try:
+            err_bytes = proc.stderr.read() if proc.stderr is not None else b""
+        except Exception:  # noqa: BLE001
+            err_bytes = b""
+        code = proc.wait()
+        err = (err_bytes or b"").decode(errors="ignore").strip()
+        if write_error is not None:
+            err = f"{err}\n[stdin] {write_error}".strip()
+        return code, err
 
     code, err = await asyncio.to_thread(_feed)
     if code != 0 or not out.exists():

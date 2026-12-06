@@ -96,12 +96,31 @@ async def main() -> None:
     check("هم ویس هم ویدیو", kinds.count("voice") == 1 and kinds.count("video") == 1, kinds)
 
     print("3) حالت voice با موزیک (assets/music خالی است؟)")
-    music_dir = CFG.music_dir
+    # ⚠️ مسیر مطلقِ ریشه‌ی مخزن — چون CFG.music_dir نسبی است و به CWD بستگی دارد
+    music_dir = Path(__file__).resolve().parents[1] / "assets" / "music"
     files = list(music_dir.glob("*")) if music_dir.exists() else []
     print(f"     music_dir={music_dir} → {len(files)} فایل")
     sent = await run_post("voice", text, music=1)
     kinds = [k for k, _ in sent]
     check("ویس فرستاده شد", kinds.count("voice") == 1, kinds)
+
+    print("4) نگهبان رگرسیون")
+    src = (
+        Path(__file__).resolve().parents[1] / "service" / "app" / "media.py"
+    ).read_text(encoding="utf-8")
+    feed = src.split("def _feed", 1)[-1].split("asyncio.to_thread(_feed)", 1)[0]
+    # باگ واقعی Actions: communicate() روی stdinِ بسته → Python ≤3.12
+    # ValueError «flush of closed file» می‌دهد و کل ویدیو می‌شکست.
+    check(
+        "proc.communicate داخل _feed نیست (باگ flush of closed file)",
+        "proc.communicate" not in feed,
+        "دوباره communicate() برگشته!",
+    )
+    check(
+        "فایل موسیقی در assets/music هست",
+        len([p for p in files if p.suffix.lower() == ".mp3"]) >= 2,
+        [p.name for p in files],
+    )
 
     print(f"\nنتیجه: {'همه پاس ✅' if not FAILS else f'{len(FAILS)} خطا ❌'}")
     if FAILS:
