@@ -22,7 +22,7 @@
  */
 
 // پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
-const VERSION = "2026-12-06.4";
+const VERSION = "2026-12-06.5";
 
 const DEFAULTS = {
   mode: "voice",
@@ -289,8 +289,11 @@ async function tg(env, method, body) {
 }
 
 function ownersOf(env) {
-  return String(env.ADMIN_IDS || "")
-    .split(",")
+  // ⚠️ فقط ارقام را نگه می‌داریم: هنگام copy/paste کاراکترهای نامرئی
+  //    (نیم‌فاصله U+200C، فاصله‌ی شکسته، BOM و ...) وارد Variable می‌شوند
+  //    و trim() آن‌ها را حذف نمی‌کند → «مالک» شناسایی نمی‌شد.
+  return String(env.ADMIN_IDS ?? "")
+    .split(/[^0-9-]+/)
     .map((s) => s.trim())
     .filter(Boolean);
 }
@@ -957,8 +960,7 @@ async function onWebhook(request, env) {
 
     // ── کنترل دسترسی در مرحله‌ی Worker (صرفه‌جویی در اجرای Actions) ──
     // GUEST_TTS=0  → فقط آیدی‌های ADMIN_IDS اجازه‌ی تبدیل متن به صدا دارند
-    const owners = String(env.ADMIN_IDS || "")
-      .split(",").map((s) => s.trim()).filter(Boolean);
+    const owners = ownersOf(env);
     const senderId = msg.from?.id != null ? String(msg.from.id) : "";
     const guestOff = ["0", "false", "off", "no"].includes(
       String(env.GUEST_TTS ?? "1").toLowerCase()
@@ -1132,6 +1134,9 @@ async function debugInfo(request, env) {
   // اگر جدول نبود، همین‌جا هم می‌سازیم تا گزارش درست باشد
   await ensureSchema(env);
 
+  const parsedOwners = ownersOf(env);
+  const maskId = (s) => (s.length > 5 ? `${s.slice(0, 3)}***${s.slice(-2)}` : "***");
+
   const out = {
     ok: true,
     version: VERSION,
@@ -1147,8 +1152,22 @@ async function debugInfo(request, env) {
     vars: {
       GITHUB_REPO: env.GITHUB_REPO || "(خالی ❌)",
       GITHUB_EVENT: env.GITHUB_EVENT || "(پیش‌فرض: voicify-post)",
-      ADMIN_IDS: env.ADMIN_IDS ?? "(این Variable اصلاً وجود ندارد)",
-      owners_detected: ownersOf(env), // آیدی‌هایی که ورکر «مدیر ارشد» می‌داند
+      owners_count: parsedOwners.length,
+      // آیدی‌ها ماسک می‌شوند تا خروجی را بی‌خطر بتوانید به اشتراک بگذارید
+      owners_detected: parsedOwners.map(maskId),
+      ADMIN_IDS: parsedOwners.length
+        ? "(تنظیم شده ✅)"
+        : env.ADMIN_IDS == null
+          ? "(این Variable اصلاً وجود ندارد ❌)"
+          : "(خالی یا نامعتبر ❌)",
+      // فقط وقتی چیزی پارس نشد کاراکترها را نشان بده تا علت دیده شود
+      ...(parsedOwners.length
+        ? {}
+        : {
+            ADMIN_IDS_codes: Array.from(String(env.ADMIN_IDS ?? ""))
+              .slice(0, 24)
+              .map((c) => c.charCodeAt(0)),
+          }),
       GUEST_TTS: env.GUEST_TTS ?? "1 (پیش‌فرض)",
       SERVICE_URL: env.SERVICE_URL || "(خالی — طبیعی است)",
     },
@@ -1205,9 +1224,10 @@ async function debugInfo(request, env) {
         ? {
             url: j.result.url || "(هیچ وب‌هوکی ثبت نشده ❌)",
             pending: j.result.pending_update_count,
+            max_connections: j.result.max_connections ?? null,
+            ip_address: j.result.ip_address || null,
             last_error: j.result.last_error_message || "(بدون خطا ✅)",
             last_error_date: ts(j.result.last_error_date),
-            last_success_date: ts(j.result.last_update_date),
           }
         : j;
       if (j.ok) {
@@ -1275,6 +1295,32 @@ async function debugInfo(request, env) {
           j.private === true
             ? "⚠️ مخزن خصوصی است — Actions سهمیه محدود دارد. عمومی‌اش کن."
             : "✅ مخزن عمومی و در دسترس";
+        // آیا GitHub Actions واقعاً فعال است؟ (تبدیل صدا بدون آن ممکن نیست)
+        try {
+          const aw = await fetch(
+            `https://api.github.com/repos/${env.GITHUB_REPO}/actions/workflows?per_page=1`,
+            {
+              headers: {
+                "user-agent": "voicify-worker/1.0",
+                authorization: `Bearer ${env.GITHUB_TOKEN}`,
+                accept: "application/vnd.github+json",
+                "x-github-api-version": "2022-11-28",
+              },
+            }
+          );
+          if (aw.status === 200) {
+            const w = await aw.json().catch(() => ({}));
+            out.github.actions = `✅ فعال — ${w.total_count ?? "?"} workflow ثبت شده`;
+          } else if (aw.status === 404) {
+            out.github.actions = "❌ Actions برای این مخزن در دسترس نیست (خاموش است)";
+            out.verdict.push("❌ GitHub Actions غیرفعال است → تبدیل صدا/ویدیو کار نمی‌کند");
+          } else {
+            out.github.actions = `⚠️ HTTP ${aw.status} — scope توکن یا وضعیت Actions را چک کن`;
+            out.verdict.push(`⚠️ بررسی Actions ممکن نشد (HTTP ${aw.status})`);
+          }
+        } catch (e) {
+          out.github.actions = "❌ " + String(e);
+        }
       } else if (r.status === 401) {
         out.github.verdict = "❌ GITHUB_TOKEN نامعتبر است یا scope ندارد (repo لازم است)";
       } else if (r.status === 404) {
@@ -1298,7 +1344,7 @@ async function debugInfo(request, env) {
   }
   if (!env.DB) out.verdict.push("❌ BINDING با نام DB وجود ندارد");
   if (!env.JOBS) out.verdict.push("❌ BINDING با نام JOBS وجود ندارد");
-  if (!ownersOf(env).length) {
+  if (!parsedOwners.length) {
     out.verdict.push(
       "❌ Variable با نام ADMIN_IDS خالی است → هیچ‌کس «مدیر ارشد» نیست و " +
         "دکمه‌های تنظیمات پاسخ 🔒 می‌دهند. مقدار: آیدی عددی خودتان (مثلاً 123456789)"

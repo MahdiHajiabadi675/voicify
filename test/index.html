@@ -415,11 +415,17 @@ async function run() {
     report("D1 متصل", j.d1 === "✅ متصل", j.d1);
     report("TELEGRAM_BOT_TOKEN دیده می‌شود", j.secrets && j.secrets.TELEGRAM_BOT_TOKEN === true,
       JSON.stringify(j.secrets));
-    report("owners_detected گزارش شد",
-      Array.isArray(j.vars && j.vars.owners_detected) && j.vars.owners_detected.includes(String(OWNER)),
+    report("owners_count == 1", j.vars && j.vars.owners_count === 1,
+      JSON.stringify(j.vars && j.vars.owners_count));
+    report("آیدی ماسک شده (محرمانه)",
+      j.vars && Array.isArray(j.vars.owners_detected) && String(j.vars.owners_detected[0]).includes("***"),
       JSON.stringify(j.vars && j.vars.owners_detected));
+    report("آیدی خام در خروجی نیست",
+      JSON.stringify(j).indexOf(String(OWNER)) === -1, "ID لک شد");
     report("همه‌ی جدول‌ها ✅ بعد از auto-fix",
       j.tables && Object.values(j.tables).every(v => v === "✅"), JSON.stringify(j.tables));
+    report("وضعیت Actions گزارش شد", typeof (j.github && j.github.actions) === "string",
+      JSON.stringify(j.github));
   }
 
   // ۱۶ — صف مصرف‌کننده: نباید GitHub را صدا بزند وقتی دستور است
@@ -473,6 +479,31 @@ async function run() {
     const j = await r.json();
     const v = (j.verdict || []).join(" | ");
     report("هشدار توکن ربات", v.includes("TELEGRAM_BOT_TOKEN"), v.slice(0, 160));
+  }
+
+  // ۲۱ — کاراکتر نامرئی در ADMIN_IDS نباید جلوی شناسایی مالک را بگیرد
+  log("h", "21) ADMIN_IDS with invisible chars (نیم‌فاصله) still yields owner");
+  { const env = fresh({ ADMIN_IDS: "\u200c111111\u200c,  222222" }); resetTraffic();
+    await webhook({ update_id: 21, message: { message_id: 21,
+      chat: privateOf(OWNER), from: { id: OWNER }, text: "/settings" } }, env);
+    const t = latestText();
+    report("مالک شناخته شد (پنل آمد)", (t || "").includes("تنظیمات ربات صوتی"),
+      (t || "(no reply)").slice(0, 60));
+    const r2 = await worker.fetch(new Request("https://w.dev/debug?key=INTTOK"), env);
+    const j2 = await r2.json();
+    report("owners_count == 2", j2.vars && j2.vars.owners_count === 2,
+      JSON.stringify(j2.vars && j2.vars.owners_count));
+  }
+
+  // ۲۲ — ADMIN_IDS نامعتبر → هشدار در verdict
+  log("h", "22) ADMIN_IDS with only invisible chars → verdict warns");
+  { const env = fresh({ ADMIN_IDS: "\u200c" });
+    const r2 = await worker.fetch(new Request("https://w.dev/debug?key=INTTOK"), env);
+    const j2 = await r2.json();
+    report("هشدار مالک خالی", (j2.verdict || []).some(v => v.includes("ADMIN_IDS")),
+      JSON.stringify(j2.verdict));
+    report("کاراکترها گزارش شد", Array.isArray(j2.vars.ADMIN_IDS_codes),
+      JSON.stringify(j2.vars.ADMIN_IDS_codes));
   }
 
   log("h", `traffic: telegram=${tgCalls.length} github=${ghCalls.length}`);
