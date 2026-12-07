@@ -1,0 +1,306 @@
+From 13810ea0a576e25a3a6d465909df091a7d63b446 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 22:48:32 +0330
+Subject: [PATCH] feat: listen-on-demand, dialogue voices, translation
+ directive
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- #بشنو: the post is shown with a "🔊 بشنو" button; audio is generated only
+  when someone clicks it (any user can listen).
+- #گفتگو: lines written as "name: text" each get their own voice, joined
+  into one audio file (ffmpeg concat); video uses a static poster.
+- #انگلیسی / #ترجمه: translate the post with Gemini's free tier; falls back
+  to the original text if translation fails.
+- README: table of all post directives.
+- Tests extended in scripts/test_features.py.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ README.md                | 14 +++++++
+ scripts/test_features.py |  9 +++++
+ service/app/handlers.py  | 84 ++++++++++++++++++++++++++++++++++++++++
+ service/app/llm.py       | 27 +++++++++++++
+ service/app/media.py     | 17 ++++++++
+ service/app/textprep.py  | 34 ++++++++++++++++
+ 6 files changed, 185 insertions(+)
+
+diff --git a/README.md b/README.md
+index 5b1ac61..9247ef0 100644
+--- a/README.md
++++ b/README.md
+@@ -177,3 +177,17 @@ voicify/
+ ## 📄 لایسنس
+ 
+ MIT — برای استفاده تجاری آزاد است.
++
++## هشتگ‌های کنترلی هر پست
++
++| هشتگ | اثر |
++|---|---|
++| `#بی‌صدا` | این پست تبدیل نمی‌شود |
++| `#ویدیو` · `#صدا` · `#هردو` | خروجی همین پست |
++| `#فرید` `#فریدشمرده` `#فریدبم` `#دیلرا` `#دیلراشمرده` `#دیلرابم` `#دیلراپرانرژی` | صدای همین پست |
++| `#متن` | فایل متن و زیرنویس SRT هم فرستاده شود |
++| `#بشنو` | متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود؛ صدا فقط با کلیک ساخته می‌شود |
++| `#انگلیسی` | ترجمه‌ی انگلیسی با Gemini (رایگان) و صدای انگلیسی |
++| `#گفتگو` | خطوط «نام: متن» هر کدام صدای جدا می‌گیرند |
++
++هشتگ‌ها قبل از خواندن از متن حذف می‌شوند و فقط روی همان پست اعمال می‌شوند.
+diff --git a/scripts/test_features.py b/scripts/test_features.py
+index d7fe64c..b01eece 100644
+--- a/scripts/test_features.py
++++ b/scripts/test_features.py
+@@ -45,6 +45,15 @@ check("شماره‌گذاری بلوک‌ها از ۱", srt.startswith("1\n00:0
+ check("هر بلوک حداکثر ۷ کلمه", all(len(c[2].split()) <= 7 for c in subtitles.cues(words)))
+ check("زمان با فرمت SRT", "00:00:03,000" in srt or "00:00:03,400" in srt, srt[:120])
+ 
++print("گفتگو و ترجمه و بشنو:")
++segs = textprep.split_dialog("علی: سلام\nنگار: سلام خوبی؟\nادامه‌ی نگار\nعلی: خوبم")
++check("سه بخش با دو گوینده", [w for w, _ in segs] == ["علی", "نگار", "علی"], segs)
++check("خط بی‌نام به گوینده‌ی قبلی می‌چسبد", "ادامه" in segs[1][1], segs)
++check("یک گوینده گفتگو نیست", textprep.split_dialog("علی: سلام\nعلی: خداحافظ") == [])
++_, o = textprep.parse_directives("متن #گفتگو #بشنو #انگلیسی")
++check("هشتگ‌های گفتگو/بشنو/انگلیسی شناسایی می‌شوند",
++      o == {"dialog": True, "listen": True, "translate": True}, o)
++
+ print("بی‌صدا و لیست سیاه (مسیر پردازش):")
+ sent: list[str] = []
+ 
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index cfd4a34..a6ce19e 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -181,6 +181,57 @@ def _na(value: Any) -> str:
+     return "—" if value is None else str(value)
+ 
+ 
++async def _send_dialogue(chat_id, segments, mode, workdir: Path, reply_to, link) -> None:
++    """هر گوینده یک صدای ثابت دارد؛ بخش‌ها پشت‌سرهم خوانده و یک فایل می‌شوند."""
++    lang = "fa" if any(textprep.detect_lang(t) == "fa" for _, t in segments) else "en"
++    pool = ["fa-farid", "fa-dilara"] if lang == "fa" else ["en-guy", "en-aria"]
++    order: list[str] = []
++    for who, _ in segments:
++        if who not in order:
++            order.append(who)
++    voice_of = {who: pool[i % len(pool)] for i, who in enumerate(order)}
++
++    parts: list[Path] = []
++    for i, (who, seg) in enumerate(segments, start=1):
++        prepared = textprep.prepare(seg, voice_of[who])
++        if not prepared.text.strip():
++            continue
++        seg_dir = workdir / f"seg_{i}"
++        seg_dir.mkdir(parents=True, exist_ok=True)
++        synth = await engines.synthesize(prepared.text, voice_of[who], prepared.lang, seg_dir)
++        parts.append(synth.path)
++    if not parts:
++        return
++
++    combined = await media.concat_audio(parts, workdir / "dialog.mp3")
++    voice_path = await media.to_voice(combined, workdir / "dialog.ogg")
++    caption = "🎭 گفتگو: " + " · ".join(order)
++    if link:
++        caption += f"\n{link}"
++    if mode in ("voice", "both"):
++        await _tg().send_voice(chat_id, voice_path, caption=caption, reply_to=reply_to)
++    if mode in ("video", "both"):
++        full = "\n".join(f"{who}: {seg}" for who, seg in segments)
++        poster = media.render_poster(full, workdir / "dialog_poster.png", lang, None)
++        video = await media.make_video(poster, voice_path, workdir / "dialog.mp4")
++        await _tg().send_video(chat_id, video, caption=caption, reply_to=reply_to)
++
++
++async def _send_listen(chat_id, reply_to, text: str, settings: dict) -> None:
++    """صدای یک پیام به درخواست کاربر (دکمه‌ی 🔊 بشنو)."""
++    voice_id = str(settings.get("voice_id", "auto"))
++    prepared = textprep.prepare(text, voice_id)
++    if not prepared.text.strip():
++        return
++    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
++    try:
++        synth = await engines.synthesize(prepared.text[: CFG.voice_max_chars], voice_id, prepared.lang, workdir)
++        ogg = await media.to_voice(synth.path, workdir / "listen.ogg")
++        await _tg().send_voice(chat_id, ogg, caption="🎙️ صوتی شد", reply_to=reply_to)
++    finally:
++        shutil.rmtree(workdir, ignore_errors=True)
++
++
+ async def _send_transcript(chat_id, text: str, synth, workdir: Path, i: int, reply_to) -> None:
+     """متن پست و (اگر زمان‌بندی کلمه‌ها باشد) زیرنویس SRT را به‌صورت فایل می‌فرستد."""
+     txt = workdir / f"post_{i}.txt"
+@@ -267,6 +318,26 @@ async def handle_post(payload: dict[str, Any]) -> None:
+     # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
+     settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
+ 
++    # #بشنو: به‌جای ساختن صدا، متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود (صدا فقط بر درخواست)
++    if directives.get("listen") and text.strip():
++        await _tg().send_message(
++            chat_id,
++            text.strip()[:3900],
++            reply_to=message_id,
++            reply_markup={"inline_keyboard": [[{"text": "🔊 بشنو", "callback_data": "listen"}]]},
++        )
++        return
++
++    # #انگلیسی / #ترجمه: ترجمه با Gemini (رایگان)؛ اگر نشد، متن اصلی خوانده می‌شود
++    if directives.get("translate"):
++        translated = await llm.translate(text, "English")
++        if translated:
++            text = translated
++            if "voice_id" not in directives:
++                settings = {**settings, "voice_id": "en-aria"}
++        else:
++            print(f"[translate] ترجمه‌ی پست {message_id} انجام نشد؛ متن اصلی خوانده می‌شود")
++
+     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
+     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
+     is_private = str(chat.get("type") or "") == "private"
+@@ -347,6 +418,13 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         voice = engines.resolve_voice(str(settings.get("voice_id", "auto")), prepared.lang)
+         link = textprep.post_link(chat, message_id)
+ 
++        # #گفتگو: هر گوینده (نام: متن) صدای جدا می‌گیرد
++        segments = textprep.split_dialog(text) if directives.get("dialog") else []
++        if segments:
++            await _send_dialogue(chat_id, segments, mode, workdir, message_id, link)
++            store.finish_job(job_id, status="done", engine="edge", seconds=round(time.time() - t0, 2))
++            return
++
+         # ── ادیت پست: حذف خروجی‌های قبلی ──
+         if payload.get("edit"):
+             for old_id in store.get_render(chat_id, message_id):
+@@ -730,6 +808,12 @@ async def handle_callback(payload: dict[str, Any]) -> None:
+     message_id = payload.get("message_id")
+     sender = (payload.get("from") or {}).get("id")
+ 
++    if data == "listen" and message_id:
++        await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
++        listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
++        await _send_listen(chat_id, int(message_id), payload.get("text") or "", listen_settings)
++        return
++
+     parsed = parse_callback(data)
+     if not parsed or not message_id:
+         await _tg().answer_callback(cb_id)
+diff --git a/service/app/llm.py b/service/app/llm.py
+index b965ff0..877cc48 100644
+--- a/service/app/llm.py
++++ b/service/app/llm.py
+@@ -67,3 +67,30 @@ async def maybe_summarize(text: str, lang: str) -> str | None:
+     except Exception as exc:  # noqa: BLE001 — خلاصه‌سازی هرگز نباید خطای اصلی را بشکند
+         print(f"[llm] خلاصه‌سازی انجام نشد: {exc}")
+         return None
++
++
++async def translate(text: str, target: str = "English") -> str | None:
++    """ترجمه‌ی متن با Gemini (رایگان). در خطا None برمی‌گرداند و متن اصلی خوانده می‌شود."""
++    if not CFG.gemini_api_key or not text.strip():
++        return None
++    prompt = (
++        f"Translate the following text into fluent {target}. "
++        "Keep numbers and names. Reply with only the translation.\n\n" + text[:12000]
++    )
++    payload = {
++        "contents": [{"parts": [{"text": prompt}]}],
++        "generationConfig": {"maxOutputTokens": 4096, "temperature": 0.2},
++    }
++    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
++    try:
++        async with httpx.AsyncClient(timeout=60) as client:
++            r = await client.post(url, params={"key": CFG.gemini_api_key}, json=payload)
++            if r.status_code != 200:
++                print(f"[llm] ترجمه: Gemini {r.status_code}")
++                return None
++            parts = r.json()["candidates"][0]["content"]["parts"]
++            out = "".join(p.get("text", "") for p in parts).strip()
++            return out or None
++    except Exception as exc:  # noqa: BLE001
++        print(f"[llm] ترجمه انجام نشد: {exc}")
++        return None
+diff --git a/service/app/media.py b/service/app/media.py
+index d53c058..14c1ebb 100644
+--- a/service/app/media.py
++++ b/service/app/media.py
+@@ -646,3 +646,20 @@ async def make_karaoke_video(
+         raise MediaError(f"ساخت ویدیوی متحرک شکست خورد: {err[-400:]}")
+     print(f"[video] ویدیوی متحرک در {time.time() - t0:.1f}s ساخته شد ({len(rendered)} قاب رندرشده)")
+     return out
++
++
++async def concat_audio(paths: list[Path], out: Path) -> Path:
++    """چند فایل صوتی را پشت‌سرهم به یک mp3 تبدیل می‌کند (ffmpeg، رایگان)."""
++    ensure_ffmpeg()
++    if not paths:
++        raise MediaError("فایل صوتی برای ترکیب وجود ندارد")
++    args = [FFMPEG, "-y"]
++    for p in paths:
++        args += ["-i", str(p)]
++    flt = "".join(f"[{i}:a]" for i in range(len(paths)))
++    args += ["-filter_complex", f"{flt}concat=n={len(paths)}:v=0:a=1[a]",
++             "-map", "[a]", "-c:a", "libmp3lame", "-b:a", "96k", str(out)]
++    code, _, err = await _run(*args)
++    if code != 0 or not out.exists():
++        raise MediaError(f"ترکیب صداها شکست خورد: {err[-300:]}")
++    return out
+diff --git a/service/app/textprep.py b/service/app/textprep.py
+index ec4bc20..da00ffa 100644
+--- a/service/app/textprep.py
++++ b/service/app/textprep.py
+@@ -205,6 +205,9 @@ _ZWNJ = "\u200c"
+ _TAG_RE = re.compile(r"#[^\s#]+")
+ 
+ _SKIP_TAGS = {"بیصدا", "nosound"}
++_TRANSLATE_TAGS = {"انگلیسی", "english", "ترجمه"}
++_LISTEN_TAGS = {"بشنو", "listen"}
++_DIALOG_TAGS = {"گفتگو", "دیالوگ", "dialog"}
+ _EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
+ _MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
+ _VOICE_TAGS = {
+@@ -240,6 +243,15 @@ def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
+         if key in _EXPORT_TAGS:
+             opts["export"] = True
+             return ""
++        if key in _TRANSLATE_TAGS:
++            opts["translate"] = True
++            return ""
++        if key in _LISTEN_TAGS:
++            opts["listen"] = True
++            return ""
++        if key in _DIALOG_TAGS:
++            opts["dialog"] = True
++            return ""
+         if key in _MODE_TAGS:
+             opts["mode"] = _MODE_TAGS[key]
+             return ""
+@@ -252,3 +264,25 @@ def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
+     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+     cleaned = "\n".join(line.strip() for line in cleaned.split("\n")).strip()
+     return cleaned, opts
++
++
++_SPEAKER_RE = re.compile(r"^\s*([^\n:：]{1,24})\s*[:：]\s*(.+)$")
++
++
++def split_dialog(text: str) -> list[tuple[str, str]]:
++    """«نام: متن» در هر خط → [(گوینده، متن)]. خطوط بی‌نام به گوینده‌ی قبلی می‌چسبند.
++
++    اگر کمتر از دو گوینده پیدا شود، فهرست خالی برمی‌گرداند (گفتگو نیست).
++    """
++    segments: list[tuple[str, str]] = []
++    for raw in (text or "").split("\n"):
++        if not raw.strip():
++            continue
++        m = _SPEAKER_RE.match(raw)
++        if m:
++            segments.append((m.group(1).strip(), m.group(2).strip()))
++        elif segments:
++            who, prev = segments[-1]
++            segments[-1] = (who, f"{prev} {raw.strip()}")
++    speakers = {who for who, _ in segments}
++    return segments if len(speakers) >= 2 else []
+-- 
+2.43.0
+

@@ -67,3 +67,30 @@ async def maybe_summarize(text: str, lang: str) -> str | None:
     except Exception as exc:  # noqa: BLE001 — خلاصه‌سازی هرگز نباید خطای اصلی را بشکند
         print(f"[llm] خلاصه‌سازی انجام نشد: {exc}")
         return None
+
+
+async def translate(text: str, target: str = "English") -> str | None:
+    """ترجمه‌ی متن با Gemini (رایگان). در خطا None برمی‌گرداند و متن اصلی خوانده می‌شود."""
+    if not CFG.gemini_api_key or not text.strip():
+        return None
+    prompt = (
+        f"Translate the following text into fluent {target}. "
+        "Keep numbers and names. Reply with only the translation.\n\n" + text[:12000]
+    )
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {"maxOutputTokens": 4096, "temperature": 0.2},
+    }
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            r = await client.post(url, params={"key": CFG.gemini_api_key}, json=payload)
+            if r.status_code != 200:
+                print(f"[llm] ترجمه: Gemini {r.status_code}")
+                return None
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            out = "".join(p.get("text", "") for p in parts).strip()
+            return out or None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[llm] ترجمه انجام نشد: {exc}")
+        return None

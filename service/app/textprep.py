@@ -205,6 +205,9 @@ _ZWNJ = "\u200c"
 _TAG_RE = re.compile(r"#[^\s#]+")
 
 _SKIP_TAGS = {"بیصدا", "nosound"}
+_TRANSLATE_TAGS = {"انگلیسی", "english", "ترجمه"}
+_LISTEN_TAGS = {"بشنو", "listen"}
+_DIALOG_TAGS = {"گفتگو", "دیالوگ", "dialog"}
 _EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
 _MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
 _VOICE_TAGS = {
@@ -240,6 +243,15 @@ def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
         if key in _EXPORT_TAGS:
             opts["export"] = True
             return ""
+        if key in _TRANSLATE_TAGS:
+            opts["translate"] = True
+            return ""
+        if key in _LISTEN_TAGS:
+            opts["listen"] = True
+            return ""
+        if key in _DIALOG_TAGS:
+            opts["dialog"] = True
+            return ""
         if key in _MODE_TAGS:
             opts["mode"] = _MODE_TAGS[key]
             return ""
@@ -252,3 +264,25 @@ def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
     cleaned = "\n".join(line.strip() for line in cleaned.split("\n")).strip()
     return cleaned, opts
+
+
+_SPEAKER_RE = re.compile(r"^\s*([^\n:：]{1,24})\s*[:：]\s*(.+)$")
+
+
+def split_dialog(text: str) -> list[tuple[str, str]]:
+    """«نام: متن» در هر خط → [(گوینده، متن)]. خطوط بی‌نام به گوینده‌ی قبلی می‌چسبند.
+
+    اگر کمتر از دو گوینده پیدا شود، فهرست خالی برمی‌گرداند (گفتگو نیست).
+    """
+    segments: list[tuple[str, str]] = []
+    for raw in (text or "").split("\n"):
+        if not raw.strip():
+            continue
+        m = _SPEAKER_RE.match(raw)
+        if m:
+            segments.append((m.group(1).strip(), m.group(2).strip()))
+        elif segments:
+            who, prev = segments[-1]
+            segments[-1] = (who, f"{prev} {raw.strip()}")
+    speakers = {who for who, _ in segments}
+    return segments if len(speakers) >= 2 else []

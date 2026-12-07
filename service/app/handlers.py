@@ -181,6 +181,57 @@ def _na(value: Any) -> str:
     return "—" if value is None else str(value)
 
 
+async def _send_dialogue(chat_id, segments, mode, workdir: Path, reply_to, link) -> None:
+    """هر گوینده یک صدای ثابت دارد؛ بخش‌ها پشت‌سرهم خوانده و یک فایل می‌شوند."""
+    lang = "fa" if any(textprep.detect_lang(t) == "fa" for _, t in segments) else "en"
+    pool = ["fa-farid", "fa-dilara"] if lang == "fa" else ["en-guy", "en-aria"]
+    order: list[str] = []
+    for who, _ in segments:
+        if who not in order:
+            order.append(who)
+    voice_of = {who: pool[i % len(pool)] for i, who in enumerate(order)}
+
+    parts: list[Path] = []
+    for i, (who, seg) in enumerate(segments, start=1):
+        prepared = textprep.prepare(seg, voice_of[who])
+        if not prepared.text.strip():
+            continue
+        seg_dir = workdir / f"seg_{i}"
+        seg_dir.mkdir(parents=True, exist_ok=True)
+        synth = await engines.synthesize(prepared.text, voice_of[who], prepared.lang, seg_dir)
+        parts.append(synth.path)
+    if not parts:
+        return
+
+    combined = await media.concat_audio(parts, workdir / "dialog.mp3")
+    voice_path = await media.to_voice(combined, workdir / "dialog.ogg")
+    caption = "🎭 گفتگو: " + " · ".join(order)
+    if link:
+        caption += f"\n{link}"
+    if mode in ("voice", "both"):
+        await _tg().send_voice(chat_id, voice_path, caption=caption, reply_to=reply_to)
+    if mode in ("video", "both"):
+        full = "\n".join(f"{who}: {seg}" for who, seg in segments)
+        poster = media.render_poster(full, workdir / "dialog_poster.png", lang, None)
+        video = await media.make_video(poster, voice_path, workdir / "dialog.mp4")
+        await _tg().send_video(chat_id, video, caption=caption, reply_to=reply_to)
+
+
+async def _send_listen(chat_id, reply_to, text: str, settings: dict) -> None:
+    """صدای یک پیام به درخواست کاربر (دکمه‌ی 🔊 بشنو)."""
+    voice_id = str(settings.get("voice_id", "auto"))
+    prepared = textprep.prepare(text, voice_id)
+    if not prepared.text.strip():
+        return
+    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
+    try:
+        synth = await engines.synthesize(prepared.text[: CFG.voice_max_chars], voice_id, prepared.lang, workdir)
+        ogg = await media.to_voice(synth.path, workdir / "listen.ogg")
+        await _tg().send_voice(chat_id, ogg, caption="🎙️ صوتی شد", reply_to=reply_to)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 async def _send_transcript(chat_id, text: str, synth, workdir: Path, i: int, reply_to) -> None:
     """متن پست و (اگر زمان‌بندی کلمه‌ها باشد) زیرنویس SRT را به‌صورت فایل می‌فرستد."""
     txt = workdir / f"post_{i}.txt"
@@ -267,6 +318,26 @@ async def handle_post(payload: dict[str, Any]) -> None:
     # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
     settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
 
+    # #بشنو: به‌جای ساختن صدا، متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود (صدا فقط بر درخواست)
+    if directives.get("listen") and text.strip():
+        await _tg().send_message(
+            chat_id,
+            text.strip()[:3900],
+            reply_to=message_id,
+            reply_markup={"inline_keyboard": [[{"text": "🔊 بشنو", "callback_data": "listen"}]]},
+        )
+        return
+
+    # #انگلیسی / #ترجمه: ترجمه با Gemini (رایگان)؛ اگر نشد، متن اصلی خوانده می‌شود
+    if directives.get("translate"):
+        translated = await llm.translate(text, "English")
+        if translated:
+            text = translated
+            if "voice_id" not in directives:
+                settings = {**settings, "voice_id": "en-aria"}
+        else:
+            print(f"[translate] ترجمه‌ی پست {message_id} انجام نشد؛ متن اصلی خوانده می‌شود")
+
     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
     is_private = str(chat.get("type") or "") == "private"
@@ -346,6 +417,13 @@ async def handle_post(payload: dict[str, Any]) -> None:
         chunks = textprep.split_long(prepared.text, limit)
         voice = engines.resolve_voice(str(settings.get("voice_id", "auto")), prepared.lang)
         link = textprep.post_link(chat, message_id)
+
+        # #گفتگو: هر گوینده (نام: متن) صدای جدا می‌گیرد
+        segments = textprep.split_dialog(text) if directives.get("dialog") else []
+        if segments:
+            await _send_dialogue(chat_id, segments, mode, workdir, message_id, link)
+            store.finish_job(job_id, status="done", engine="edge", seconds=round(time.time() - t0, 2))
+            return
 
         # ── ادیت پست: حذف خروجی‌های قبلی ──
         if payload.get("edit"):
@@ -729,6 +807,12 @@ async def handle_callback(payload: dict[str, Any]) -> None:
     chat_id = int(chat.get("id", 0))
     message_id = payload.get("message_id")
     sender = (payload.get("from") or {}).get("id")
+
+    if data == "listen" and message_id:
+        await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
+        listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
+        await _send_listen(chat_id, int(message_id), payload.get("text") or "", listen_settings)
+        return
 
     parsed = parse_callback(data)
     if not parsed or not message_id:

@@ -45,6 +45,15 @@ check("شماره‌گذاری بلوک‌ها از ۱", srt.startswith("1\n00:0
 check("هر بلوک حداکثر ۷ کلمه", all(len(c[2].split()) <= 7 for c in subtitles.cues(words)))
 check("زمان با فرمت SRT", "00:00:03,000" in srt or "00:00:03,400" in srt, srt[:120])
 
+print("گفتگو و ترجمه و بشنو:")
+segs = textprep.split_dialog("علی: سلام\nنگار: سلام خوبی؟\nادامه‌ی نگار\nعلی: خوبم")
+check("سه بخش با دو گوینده", [w for w, _ in segs] == ["علی", "نگار", "علی"], segs)
+check("خط بی‌نام به گوینده‌ی قبلی می‌چسبد", "ادامه" in segs[1][1], segs)
+check("یک گوینده گفتگو نیست", textprep.split_dialog("علی: سلام\nعلی: خداحافظ") == [])
+_, o = textprep.parse_directives("متن #گفتگو #بشنو #انگلیسی")
+check("هشتگ‌های گفتگو/بشنو/انگلیسی شناسایی می‌شوند",
+      o == {"dialog": True, "listen": True, "translate": True}, o)
+
 print("بی‌صدا و لیست سیاه (مسیر پردازش):")
 sent: list[str] = []
 

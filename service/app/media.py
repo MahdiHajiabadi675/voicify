@@ -646,3 +646,20 @@ async def make_karaoke_video(
         raise MediaError(f"ساخت ویدیوی متحرک شکست خورد: {err[-400:]}")
     print(f"[video] ویدیوی متحرک در {time.time() - t0:.1f}s ساخته شد ({len(rendered)} قاب رندرشده)")
     return out
+
+
+async def concat_audio(paths: list[Path], out: Path) -> Path:
+    """چند فایل صوتی را پشت‌سرهم به یک mp3 تبدیل می‌کند (ffmpeg، رایگان)."""
+    ensure_ffmpeg()
+    if not paths:
+        raise MediaError("فایل صوتی برای ترکیب وجود ندارد")
+    args = [FFMPEG, "-y"]
+    for p in paths:
+        args += ["-i", str(p)]
+    flt = "".join(f"[{i}:a]" for i in range(len(paths)))
+    args += ["-filter_complex", f"{flt}concat=n={len(paths)}:v=0:a=1[a]",
+             "-map", "[a]", "-c:a", "libmp3lame", "-b:a", "96k", str(out)]
+    code, _, err = await _run(*args)
+    if code != 0 or not out.exists():
+        raise MediaError(f"ترکیب صداها شکست خورد: {err[-300:]}")
+    return out
