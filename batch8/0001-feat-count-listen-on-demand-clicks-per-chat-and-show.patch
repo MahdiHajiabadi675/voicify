@@ -1,0 +1,65 @@
+From 4a82f275e3c61dcc79b043847d9dede629acb3ef Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 23:14:45 +0330
+Subject: [PATCH] feat: count listen-on-demand clicks per chat and show in
+ /mystats
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ service/app/handlers.py |  4 +++-
+ service/app/store.py    | 16 ++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index 7be5433..7137fe8 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -688,7 +688,8 @@ async def handle_command(payload: dict[str, Any]) -> None:
+             f"📊 آمار شما\n"
+             f"امروز: {used_today} تبدیل\n"
+             f"باقی‌مانده‌ی امروز: {left}\n"
+-            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}",
++            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}\n"
++            f"🔊 دفعات «بشنو»: {await store.listen_count(chat_id)}",
+             reply_to=reply_to,
+         )
+         return
+@@ -874,6 +875,7 @@ async def handle_callback(payload: dict[str, Any]) -> None:
+     if data == "listen" and message_id:
+         await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
+         listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
++        await store.bump_listen(chat_id)
+         await _send_listen(chat_id, int(message_id), payload.get("text") or "", listen_settings)
+         return
+ 
+diff --git a/service/app/store.py b/service/app/store.py
+index baa3562..a345b69 100644
+--- a/service/app/store.py
++++ b/service/app/store.py
+@@ -308,6 +308,22 @@ def _used(conn: sqlite3.Connection, key: int) -> int:
+     return int(row["count"]) if row else 0
+ 
+ 
++async def bump_listen(chat_id: int) -> None:
++    """شمارنده‌ی کلیک «🔊 بشنو» برای هر کانال/کاربر (تقریبی: خواندن-نوشتن ساده در kv)."""
++    try:
++        n = int(await get_kv(f"listens:{chat_id}", 0) or 0)
++        await set_kv(f"listens:{chat_id}", n + 1)
++    except Exception as exc:  # noqa: BLE001
++        print(f"[store] شمارنده‌ی بشنو ذخیره نشد: {exc}")
++
++
++async def listen_count(chat_id: int) -> int:
++    try:
++        return int(await get_kv(f"listens:{chat_id}", 0) or 0)
++    except Exception:  # noqa: BLE001
++        return 0
++
++
+ async def used_today(key: int) -> int:
+     """تعداد تبدیل‌های امروزِ یک کلید (chat_id کاربر/کانال یا GLOBAL_KEY)."""
+     if PRODUCTION_MODE:
+-- 
+2.43.0
+
