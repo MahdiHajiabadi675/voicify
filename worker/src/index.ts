@@ -186,6 +186,117 @@ export default {
           return json({ ok: true });
         }
 
+        // ── صف پست‌ها و خلاصه‌ی پرسش (حالت convert_mode = digest) ──
+        if (url.pathname === "/api/pending" && request.method === "POST") {
+          const b = (await request.json()) as { chat_id: number; message_id: number; text: string; opts?: unknown };
+          const r = await env.DB.prepare(
+            "INSERT INTO pending_posts (chat_id, message_id, text, opts) VALUES (?, ?, ?, ?) RETURNING id"
+          )
+            .bind(b.chat_id, b.message_id, b.text, JSON.stringify(b.opts ?? {}))
+            .first<{ id: number }>();
+          return json({ ok: true, id: r?.id ?? null });
+        }
+        if (url.pathname === "/api/pending/chats" && request.method === "GET") {
+          const status = url.searchParams.get("status") ?? "waiting";
+          const rows = await env.DB.prepare("SELECT DISTINCT chat_id FROM pending_posts WHERE status = ?")
+            .bind(status)
+            .all<{ chat_id: number }>();
+          return json({ chats: (rows.results ?? []).map((r) => r.chat_id) });
+        }
+        if (url.pathname === "/api/pending/expire" && request.method === "POST") {
+          const minutes = Number(url.searchParams.get("min") ?? "180");
+          await env.DB.prepare(
+            "UPDATE pending_posts SET status = 'dropped', text = NULL WHERE status = 'waiting' AND created_at < datetime('now', ?)"
+          )
+            .bind(`-${minutes} minutes`)
+            .run();
+          return json({ ok: true });
+        }
+        const pm = url.pathname.match(/^\/api\/pending\/(\d+)$/);
+        if (pm) {
+          const id = Number(pm[1]);
+          if (request.method === "GET") {
+            const row = await env.DB.prepare(
+              "SELECT id, chat_id, message_id, text, opts, status FROM pending_posts WHERE id = ?"
+            )
+              .bind(id)
+              .first();
+            return json({ item: row ?? null });
+          }
+          if (request.method === "PUT") {
+            const b = (await request.json()) as { status: string };
+            const final = b.status === "done" || b.status === "dropped";
+            await env.DB.prepare(
+              `UPDATE pending_posts SET status = ?${final ? ", text = NULL" : ""} WHERE id = ?`
+            )
+              .bind(b.status, id)
+              .run();
+            return json({ ok: true });
+          }
+        }
+        if (url.pathname === "/api/pending" && request.method === "GET") {
+          const status = url.searchParams.get("status") ?? "waiting";
+          const chat = Number(url.searchParams.get("chat") ?? "0");
+          const rows = await env.DB.prepare(
+            "SELECT id, chat_id, message_id, text, opts, status, created_at FROM pending_posts WHERE status = ? AND chat_id = ? ORDER BY id"
+          )
+            .bind(status, chat)
+            .all();
+          return json({ items: rows.results ?? [] });
+        }
+
+        if (url.pathname === "/api/digests" && request.method === "POST") {
+          const b = (await request.json()) as { chat_id: number; owner_id: number; ids: number[] };
+          const r = await env.DB.prepare(
+            "INSERT INTO digests (chat_id, owner_id, ids) VALUES (?, ?, ?) RETURNING id"
+          )
+            .bind(b.chat_id, b.owner_id, JSON.stringify(b.ids))
+            .first<{ id: number }>();
+          return json({ ok: true, id: r?.id ?? null });
+        }
+        if (url.pathname === "/api/digests" && request.method === "GET") {
+          const status = url.searchParams.get("status") ?? "open";
+          const rows = await env.DB.prepare("SELECT * FROM digests WHERE status = ? ORDER BY id")
+            .bind(status)
+            .all();
+          return json({ items: rows.results ?? [] });
+        }
+        if (url.pathname === "/api/digests/last" && request.method === "GET") {
+          const chat = Number(url.searchParams.get("chat") ?? "0");
+          const row = await env.DB.prepare(
+            "SELECT created_at FROM digests WHERE chat_id = ? ORDER BY id DESC LIMIT 1"
+          )
+            .bind(chat)
+            .first<{ created_at: string }>();
+          return json({ created_at: row?.created_at ?? null });
+        }
+        const dm = url.pathname.match(/^\/api\/digests\/(\d+)$/);
+        if (dm) {
+          const id = Number(dm[1]);
+          if (request.method === "GET") {
+            const row = await env.DB.prepare("SELECT * FROM digests WHERE id = ?").bind(id).first();
+            return json({ item: row ?? null });
+          }
+          if (request.method === "PUT") {
+            const b = (await request.json()) as {
+              status?: string;
+              message_id?: number;
+              selected?: number[];
+            };
+            const sets: string[] = [];
+            const binds: unknown[] = [];
+            if (b.status !== undefined) { sets.push("status = ?"); binds.push(b.status); }
+            if (b.message_id !== undefined) { sets.push("message_id = ?"); binds.push(b.message_id); }
+            if (b.selected !== undefined) { sets.push("selected = ?"); binds.push(JSON.stringify(b.selected)); }
+            if (sets.length) {
+              await env.DB.prepare(`UPDATE digests SET ${sets.join(", ")} WHERE id = ?`)
+                .bind(...binds, id)
+                .run();
+            }
+            return json({ ok: true });
+          }
+        }
+
         // تنظیمات زنده (مثلاً سقف‌ها و پیام خصوصی از پنل /admin)
         const kvm = url.pathname.match(/^\/api\/kv\/([\w-]{1,64})$/);
         if (kvm) {

@@ -112,6 +112,14 @@ async def run_keepalive() -> int:
 
     ok = True
 
+    # ۰) حالت «خلاصه‌ی پرسش»: پست‌های جمع‌شده را بررسی و خلاصه‌ی تازه می‌فرستد
+    try:
+        from app import digest
+
+        await digest.tick()
+    except Exception as exc:  # noqa: BLE001 — خطای خلاصه نباید پشتیبان سلامت را بخواباند
+        print(f"[digest] tick شکست خورد: {type(exc).__name__}: {exc}")
+
     # ۱) سلامت Worker
     if CFG.worker_api_url:
         try:

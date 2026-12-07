@@ -217,6 +217,31 @@ async def _send_dialogue(chat_id, segments, mode, workdir: Path, reply_to, link)
         await _tg().send_video(chat_id, video, caption=caption, reply_to=reply_to)
 
 
+async def send_post_audio(chat_id, reply_to, text: str, settings: dict, opts: dict) -> None:
+    """پست ذخیره‌شده را (با هشتگ‌های همان پست) صوتی/ویدیویی و ریپلای به خود پست می‌فرستد."""
+    mode = str(opts.get("mode") or settings.get("mode", "voice"))
+    voice_id = str(opts.get("voice_id") or settings.get("voice_id", "auto"))
+    prepared = textprep.prepare(text, voice_id)
+    if not prepared.text.strip():
+        return
+    link = textprep.post_link({"username": settings.get("username")}, reply_to)
+    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
+    try:
+        for i, chunk in enumerate(textprep.split_long(prepared.text, CFG.voice_max_chars), start=1):
+            synth = await engines.synthesize(chunk, voice_id, prepared.lang, workdir)
+            ogg = await media.to_voice(synth.path, workdir / f"post_{i}.ogg")
+            part = f" ({i})" if i > 1 else ""
+            if mode in ("voice", "both"):
+                cap = "🎙️ صوتی شد" + part + (f"\n{link}" if link else "")
+                await _tg().send_voice(chat_id, ogg, caption=cap, reply_to=reply_to)
+            if mode in ("video", "both"):
+                poster = media.render_poster(chunk[: CFG.max_chars], workdir / f"poster_{i}.png", prepared.lang, None)
+                video = await media.make_video(poster, ogg, workdir / f"post_{i}.mp4")
+                await _tg().send_video(chat_id, video, caption=("🎬 ویدیو" + part + (f"\n{link}" if link else "")), reply_to=reply_to)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
 async def _send_listen(chat_id, reply_to, text: str, settings: dict) -> None:
     """صدای یک پیام به درخواست کاربر (دکمه‌ی 🔊 بشنو)."""
     voice_id = str(settings.get("voice_id", "auto"))
@@ -317,6 +342,20 @@ async def handle_post(payload: dict[str, Any]) -> None:
         return
     # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
     settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
+
+    # حالت «خلاصه‌ی پرسش»: پست جمع می‌شود و مالک هر چند ساعت انتخاب می‌کند
+    if settings.get("convert_mode") == "digest":
+        if payload.get("edit") or not text.strip():
+            return
+        from . import digest
+
+        await digest.enqueue(
+            chat_id,
+            int(message_id or 0),
+            text,
+            {k: v for k, v in directives.items() if k in ("mode", "voice_id", "dialog", "translate")},
+        )
+        return
 
     # #بشنو: به‌جای ساختن صدا، متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود (صدا فقط بر درخواست)
     if directives.get("listen") and text.strip():
@@ -612,6 +651,7 @@ async def handle_command(payload: dict[str, Any]) -> None:
             chat_id,
             "🔐 حریم خصوصی Voicify\n\n"
             "• متن پست‌ها ذخیره نمی‌شود؛ فقط زمان پردازش، تعداد نویسه و شناسه‌ی فایل ارسالی در آمار ثبت می‌شود.\n"
+            "• در حالت «خلاصه‌ی پرسش» متن پست‌های منتظر حداکثر ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود.\n"
             "• فایل‌های صوتی و ویدیویی فقط برای ارسال ساخته می‌شوند و بعد از پردازش پاک می‌شوند.\n"
             "• برای کنترل هر پست از هشتگ‌ها استفاده کنید: #بی‌صدا · #ویدیو · #متن",
             reply_to=reply_to,
@@ -808,6 +848,12 @@ async def handle_callback(payload: dict[str, Any]) -> None:
     message_id = payload.get("message_id")
     sender = (payload.get("from") or {}).get("id")
 
+    if data.startswith("dg:"):
+        from . import digest
+
+        await digest.on_callback(payload)
+        return
+
     if data == "listen" and message_id:
         await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
         listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
@@ -841,6 +887,13 @@ async def handle_callback(payload: dict[str, Any]) -> None:
     # فقط مدیر (مالک ربات یا ادمین چت) می‌تواند تنظیمات را عوض کند
     if not await _can_manage(chat, payload):
         await _tg().answer_callback(cb_id, "🔒 فقط مدیر ربات می‌تواند تنظیمات را تغییر دهد.", alert=True)
+        return
+
+    if section == "conv":
+        new_mode = "auto" if settings.get("convert_mode") == "digest" else "digest"
+        settings = await store.put_settings(_settings_target(chat), {"convert_mode": new_mode}, meta=_meta(chat, payload))
+        await _tg().answer_callback(cb_id, "حالت: " + ("خلاصه‌ی پرسش" if new_mode == "digest" else "خودکار"))
+        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
         return
 
     if section == "close":

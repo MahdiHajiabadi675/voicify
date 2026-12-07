@@ -71,6 +71,10 @@ def kb_main(s: dict[str, Any]) -> dict[str, Any]:
             _btn(f"🔁 ادیت پست: {'✅' if s.get('edit_updates') else '❌'}", "cfg:toggle:edit_updates"),
             _btn(f"🚦 {'✅ فعال' if s.get('enabled') else '❌ غیرفعال'}", "cfg:toggle:enabled"),
         ],
+        [_btn(
+            "🗓 تبدیل: " + ("خلاصه‌ی پرسش" if s.get("convert_mode") == "digest" else "خودکار"),
+            "cfg:conv:toggle",
+        )],
         [_btn("❌ بستن", "cfg:close")],
     ]
     return {"inline_keyboard": rows}

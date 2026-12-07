@@ -52,6 +52,32 @@ CREATE TABLE IF NOT EXISTS usage_daily (
   PRIMARY KEY (chat_id, day)
 );
 
+-- حالت «خلاصه‌ی پرسش»: پست‌های جدیدِ منتظرِ تصمیم مالک
+-- (هر متن فقط تا ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود)
+ALTER TABLE channels ADD COLUMN convert_mode TEXT NOT NULL DEFAULT 'auto';
+
+CREATE TABLE IF NOT EXISTS pending_posts (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id     INTEGER NOT NULL,
+  message_id  INTEGER NOT NULL,
+  text        TEXT,
+  opts        TEXT NOT NULL DEFAULT '{}',
+  status      TEXT NOT NULL DEFAULT 'waiting',   -- waiting | done | dropped
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_posts(status, chat_id);
+
+CREATE TABLE IF NOT EXISTS digests (
+  id          INTEGER PRIMARY KEY AUTOINCREMENT,
+  chat_id     INTEGER NOT NULL,
+  owner_id    INTEGER NOT NULL,
+  message_id  INTEGER,                            -- پیام خصوصی خلاصه در چت مالک
+  ids         TEXT NOT NULL DEFAULT '[]',         -- شناسه‌ی پست‌های منتظر
+  selected    TEXT NOT NULL DEFAULT '[]',         -- انتخاب فعلی مالک
+  status      TEXT NOT NULL DEFAULT 'open',       -- open | done | expired
+  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
 -- تنظیمات زنده‌ی سرویس (سقف‌ها، پیام خصوصی) — از پنل /admin تغییر می‌کند
 CREATE TABLE IF NOT EXISTS kv (
   k TEXT PRIMARY KEY,

@@ -1,0 +1,969 @@
+From 9e30259534c85be95a91925b75dfccebff33dd3c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 23:02:43 +0330
+Subject: [PATCH] feat: digest mode for converting new posts with owner
+ approval
+
+- New channel mode convert_mode=digest (toggle in /settings). New posts are
+  queued instead of converted.
+- Every DIGEST_EVERY_MIN minutes (default 120) the channel owner receives a
+  private message listing up to 10 new posts with toggle buttons, "all",
+  "none" and "convert selected".
+- Selected posts are converted and sent as replies to the original posts.
+- If the owner does not answer within 30 minutes, the summary is deleted and
+  nothing is converted. Pending post text is kept at most 3 hours.
+- Scheduled every 30 minutes from the workflow; Worker gets pending/digest
+  routes and tables (see schema.sql, run the ALTER once on existing D1).
+- Tests: scripts/test_digest.py covers queueing, approval, owner check,
+  expiry and deletion.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ .github/workflows/bot.yml  |   2 +
+ scripts/gh_run.py          |   8 ++
+ scripts/test_digest.py     | 136 ++++++++++++++++++++++
+ service/app/digest.py      | 225 +++++++++++++++++++++++++++++++++++++
+ service/app/handlers.py    |  53 +++++++++
+ service/app/settings_ui.py |   4 +
+ service/app/store.py       | 202 ++++++++++++++++++++++++++++++++-
+ worker/schema.sql          |  26 +++++
+ worker/src/index.ts        | 111 ++++++++++++++++++
+ worker/src/settings.ts     |   3 +-
+ 10 files changed, 767 insertions(+), 3 deletions(-)
+ create mode 100644 scripts/test_digest.py
+ create mode 100644 service/app/digest.py
+
+diff --git a/.github/workflows/bot.yml b/.github/workflows/bot.yml
+index 5f42a69..edc3eff 100644
+--- a/.github/workflows/bot.yml
++++ b/.github/workflows/bot.yml
+@@ -22,6 +22,8 @@ on:
+   schedule:
+     # پشتیبان هر یک ساعت (دقیقه‌ی ۷ تا تأخیرهای زمان‌بندی گیت‌هاب جبران شود)
+     - cron: "7 * * * *"
++    # حالت «خلاصه‌ی پرسش»: هر ۳۰ دقیقه پیام‌های جمع‌شده را بررسی می‌کند
++    - cron: "*/30 * * * *"
+ 
+   workflow_dispatch: {}
+ 
+diff --git a/scripts/gh_run.py b/scripts/gh_run.py
+index 9bfa870..a80571a 100644
+--- a/scripts/gh_run.py
++++ b/scripts/gh_run.py
+@@ -112,6 +112,14 @@ async def run_keepalive() -> int:
+ 
+     ok = True
+ 
++    # ۰) حالت «خلاصه‌ی پرسش»: پست‌های جمع‌شده را بررسی و خلاصه‌ی تازه می‌فرستد
++    try:
++        from app import digest
++
++        await digest.tick()
++    except Exception as exc:  # noqa: BLE001 — خطای خلاصه نباید پشتیبان سلامت را بخواباند
++        print(f"[digest] tick شکست خورد: {type(exc).__name__}: {exc}")
++
+     # ۱) سلامت Worker
+     if CFG.worker_api_url:
+         try:
+diff --git a/scripts/test_digest.py b/scripts/test_digest.py
+new file mode 100644
+index 0000000..f115fdd
+--- /dev/null
++++ b/scripts/test_digest.py
+@@ -0,0 +1,136 @@
++"""تست جریان «خلاصه‌ی پرسش» در حالت محلی (بدون شبکه، با تلگرام و صدای ساختگی).
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_digest.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sqlite3
++import sys
++import tempfile
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++DATA = tempfile.mkdtemp(prefix="voicify-digest-")
++os.environ["DATA_DIR"] = DATA
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import digest, handlers, store  # noqa: E402
++
++FAILS: list[str] = []
++CHAT, OWNER = -1001, 77
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++class FakeTG:
++    def __init__(self) -> None:
++        self.sent: list[tuple[int, str, dict | None]] = []
++        self.edits: list[tuple[str, dict]] = []
++        self.deleted: list[int] = []
++        self.voices: list[int] = []
++
++    async def send_message(self, chat_id, text, reply_markup=None, **kw):
++        self.sent.append((chat_id, text, reply_markup))
++        return {"message_id": 500 + len(self.sent)}
++
++    async def call(self, method, **kw):
++        self.edits.append((method, kw))
++        return {}
++
++    async def answer_callback(self, cb_id, text=None, alert=False):
++        return None
++
++    async def delete_message(self, chat_id, message_id):
++        self.deleted.append(message_id)
++        return True
++
++    async def send_voice(self, chat_id, path, **kw):
++        self.voices.append(kw.get("reply_to") or -1)
++        return {"message_id": 9}
++
++
++tg = FakeTG()
++handlers.TG = tg
++handlers._tg = lambda: tg
++produced: list[int] = []
++
++
++async def fake_send_post_audio(chat_id, reply_to, text, settings, opts):
++    produced.append(int(reply_to))
++
++
++handlers.send_post_audio = fake_send_post_audio
++
++
++def set_owner_and_mode() -> None:
++    store._db()
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    conn.execute("INSERT OR REPLACE INTO channels (chat_id, title, added_by, convert_mode) VALUES (?, 'کانال', ?, 'digest')", (CHAT, OWNER))
++    conn.commit()
++    conn.close()
++
++
++async def main() -> None:
++    set_owner_and_mode()
++
++    print("جمع‌آوری پست‌ها:")
++    for i in range(3):
++        await digest.enqueue(CHAT, 100 + i, f"پست شماره {i}", {})
++    check("سه پست در صف", len(await store.queue_list(CHAT, "waiting")) == 3)
++
++    print("خلاصه‌ی اول:")
++    await digest.tick()
++    check("یک پیام خصوصی به مالک", len(tg.sent) == 1 and tg.sent[0][0] == OWNER, tg.sent)
++    dig = (await store.digest_list("open"))[0]
++    check("خلاصه ثبت شده", dig["owner_id"] == OWNER and len(dig["ids"]) == 3, dig)
++
++    print("انتخاب و تبدیل:")
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{dig['id']}:t:0"})
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{dig['id']}:t:2"})
++    check("دو پست انتخاب شد", len((await store.digest_get(dig["id"]))["selected"]) == 2)
++    await digest.on_callback({"callback_id": "c", "from": {"id": 999}, "data": f"dg:{dig['id']}:ok"})
++    check("غیرمالک نمی‌تواند تأیید کند", produced == [], produced)
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{dig['id']}:ok"})
++    check("دو پست ریپلای‌شده تبدیل شدند", sorted(produced) == [100, 102], produced)
++    check("پست بدون انتخاب رها شد", (await store.queue_list(CHAT, "waiting")) == [])
++    check("خلاصه بسته شد", (await store.digest_get(dig["id"]))["status"] == "done")
++
++    print("انقضا (بی‌پاسخ):")
++    for i in range(2):
++        await digest.enqueue(CHAT, 200 + i, f"جدید {i}", {})
++    # خلاصه‌ی دوم را با زمان قدیمی بسازیم تا از مهلت گذشته باشد
++    await digest.tick()  # فاصله‌ی ۲ ساعت از خلاصه‌ی قبلی هنوز نگذشته → نباید بفرستد
++    check("قبل از فاصله‌ی زمانی خلاصه‌ی جدید نمی‌فرستد", len(tg.sent) == 1, len(tg.sent))
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
++    conn.execute("UPDATE digests SET created_at = ? WHERE id = ?", (old, dig["id"]))
++    conn.execute("UPDATE pending_posts SET created_at = ? WHERE status = 'waiting'", (old,))
++    conn.commit()
++    conn.close()
++    await digest.tick()
++    check("خلاصه‌ی تازه پس از فاصله فرستاده شد", len(tg.sent) == 2, len(tg.sent))
++    dig2 = (await store.digest_list("open"))[0]
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    conn.execute("UPDATE digests SET created_at = ? WHERE id = ?", (old, dig2["id"]))
++    conn.commit()
++    conn.close()
++    await digest.tick()
++    check("بعد از ۳۰ دقیقه بی‌پاسخ، پیام خلاصه پاک شد", dig2["message_id"] in tg.deleted, tg.deleted)
++    check("بعد از انقضا هیچ تبدیلی انجام نشد", produced == [100, 102], produced)
++    check("پست‌های رها‌شده دیگر منتظر نیستند", (await store.queue_list(CHAT, "waiting")) == [])
++
++    print()
++    if FAILS:
++        print(f"❌ {len(FAILS)} تست ناموفق")
++        sys.exit(1)
++    print("✅ همه‌ی تست‌ها گذشتند")
++
++
++asyncio.run(main())
+diff --git a/service/app/digest.py b/service/app/digest.py
+new file mode 100644
+index 0000000..e7fc574
+--- /dev/null
++++ b/service/app/digest.py
+@@ -0,0 +1,225 @@
++"""حالت «خلاصه‌ی پرسش» (convert_mode = digest).
++
++پست‌های جدیدِ کانال جمع می‌شوند. هر چند ساعت (DIGEST_EVERY_MIN، پیش‌فرض ۱۲۰)
++یک پیام خصوصی به مالک کانال می‌رود با فهرست پست‌ها و دکمه‌ی انتخاب.
++
++  • مالک هر پست را انتخاب می‌کند و «تبدیل انتخاب‌ها» را می‌زند؛ پاسخ صوتی
++    هر پست به‌عنوان ریپلای به همان پستِ کانال فرستاده می‌شود.
++  • اگر تا ۳۰ دقیقه پاسخ داده نشود، پیام خلاصه پاک می‌شود و هیچ تبدیلی انجام
++    نمی‌شود (پست‌ها «رها» می‌شوند).
++  • متن پست‌ها حداکثر ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود.
++
++اجرای دوره‌ای: tick() از زمان‌بندی گیت‌هاب (هر ۳۰ دقیقه) صدا زده می‌شود.
++"""
++
++from __future__ import annotations
++
++import os
++import shutil
++import tempfile
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++from typing import Any
++
++from . import engines, handlers, media, store, textprep
++from .config import CFG
++
++EVERY_MIN = int(os.getenv("DIGEST_EVERY_MIN", "120") or 120)
++DECIDE_MIN = 30       # مهلت پاسخ مالک
++PENDING_MIN = 180     # حداکثر نگه‌داری متن پست
++MAX_ITEMS = 10        # پست‌ها در هر خلاصه
++
++
++def _parse(ts: str | None) -> datetime | None:
++    if not ts:
++        return None
++    try:
++        return datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
++    except ValueError:
++        return None
++
++
++def _preview(text: str | None, n: int = 70) -> str:
++    one = " ".join((text or "").split())
++    return one if len(one) <= n else one[: n - 1] + "…"
++
++
++def _render(did: int, items: list[dict[str, Any]], sel: set[int], title: str) -> tuple[str, dict[str, Any]]:
++    lines = [f"🗓 پست‌های جدید «{title}»", ""]
++    rows: list[list[dict[str, str]]] = []
++    buttons: list[dict[str, str]] = []
++    for i, it in enumerate(items):
++        mark = "✅" if it["id"] in sel else "⬜"
++        lines.append(f"{i + 1}. {_preview(it.get('text'))}")
++        buttons.append({"text": f"{mark} {i + 1}", "callback_data": f"dg:{did}:t:{i}"})
++        if len(buttons) == 5:
++            rows.append(buttons)
++            buttons = []
++    if buttons:
++        rows.append(buttons)
++    rows.append([
++        {"text": "✔️ تبدیل انتخاب‌ها", "callback_data": f"dg:{did}:ok"},
++    ])
++    rows.append([
++        {"text": "همه", "callback_data": f"dg:{did}:all"},
++        {"text": "هیچ‌کدام", "callback_data": f"dg:{did}:none"},
++    ])
++    lines += ["", f"شماره‌ها را انتخاب کنید و «تبدیل انتخاب‌ها» را بزنید.",
++              f"بدون پاسخ تا {DECIDE_MIN} دقیقه، این پیام پاک می‌شود و تبدیلی انجام نمی‌شود."]
++    return "\n".join(lines), {"inline_keyboard": rows}
++
++
++async def enqueue(chat_id: int, message_id: int, text: str, opts: dict[str, Any]) -> None:
++    await store.queue_add(chat_id, message_id, text, opts)
++
++
++async def _send_digest(chat_id: int, pend: list[dict[str, Any]]) -> None:
++    settings = await store.get_settings(chat_id, None)
++    owner = settings.get("added_by")
++    if not owner:
++        print(f"[digest] مالک کانال {chat_id} ثبت نشده؛ خلاصه فرستاده نشد")
++        return
++    items = pend[:MAX_ITEMS]
++    did = await store.digest_create(chat_id, int(owner), [int(p["id"]) for p in items])
++    if not did:
++        return
++    text, kb = _render(did, items, set(), str(settings.get("title") or chat_id))
++    try:
++        res = await handlers._tg().send_message(int(owner), text, reply_markup=kb)
++    except Exception as exc:  # noqa: BLE001 — مالک هنوز ربات را در خصوصی استارت نکرده
++        print(f"[digest] پیام به مالک {owner} نرسید: {exc}")
++        await store.digest_update(did, status="expired")
++        return
++    await store.digest_update(did, message_id=int(res.get("message_id") or 0))
++
++
++async def _expire(d: dict[str, Any]) -> None:
++    if d.get("message_id"):
++        await handlers._tg().delete_message(int(d["owner_id"]), int(d["message_id"]))
++    await store.digest_update(int(d["id"]), status="expired")
++    for pid in d.get("ids", []):
++        p = await store.queue_get(int(pid))
++        if p and p.get("status") == "waiting":
++            await store.queue_set(int(pid), "dropped")
++
++
++async def tick() -> None:
++    """یک نوبت کار دوره‌ای: منقضی‌کردن، و فرستادن خلاصه‌های تازه."""
++    now = datetime.now(timezone.utc)
++    await store.queue_expire(PENDING_MIN)
++
++    for d in await store.digest_list("open"):
++        created = _parse(d.get("created_at"))
++        if created and now - created >= timedelta(minutes=DECIDE_MIN):
++            await _expire(d)
++
++    open_chats = {int(d["chat_id"]) for d in await store.digest_list("open")}
++    for chat_id in await store.queue_chats("waiting"):
++        if chat_id in open_chats:
++            continue
++        last = _parse(await store.digest_last_at(chat_id))
++        if last and now - last < timedelta(minutes=EVERY_MIN):
++            continue
++        pend = await store.queue_list(chat_id, "waiting")
++        if pend:
++            await _send_digest(chat_id, pend)
++
++
++async def on_callback(payload: dict[str, Any]) -> None:
++    """دکمه‌های خلاصه: dg:<id>:t:<i> · dg:<id>:all · dg:<id>:none · dg:<id>:ok"""
++    tg = handlers._tg()
++    cb_id = payload.get("callback_id") or ""
++    sender = int((payload.get("from") or {}).get("id") or 0)
++    parts = (payload.get("data") or "").split(":")
++    try:
++        did, act = int(parts[1]), parts[2]
++    except (IndexError, ValueError):
++        await tg.answer_callback(cb_id)
++        return
++
++    d = await store.digest_get(did)
++    if not d or d.get("status") != "open":
++        await tg.answer_callback(cb_id, "این پرسش دیگر فعال نیست.", alert=True)
++        return
++    if sender != int(d["owner_id"]):
++        await tg.answer_callback(cb_id, "🔒 فقط مالک کانال می‌تواند انتخاب کند.", alert=True)
++        return
++
++    ids = [int(x) for x in d.get("ids", [])]
++    sel = set(int(x) for x in d.get("selected", []))
++
++    if act == "t" and len(parts) > 3 and parts[3].isdigit() and int(parts[3]) < len(ids):
++        pid = ids[int(parts[3])]
++        sel.symmetric_difference_update({pid})
++        await store.digest_update(did, selected=sorted(sel))
++        await tg.answer_callback(cb_id)
++        await _refresh(d, ids, sel)
++        return
++    if act == "all":
++        sel = set(ids)
++        await store.digest_update(did, selected=sorted(sel))
++        await tg.answer_callback(cb_id)
++        await _refresh(d, ids, sel)
++        return
++    if act == "none":
++        await store.digest_update(did, selected=[])
++        await tg.answer_callback(cb_id)
++        await _refresh(d, ids, set())
++        return
++    if act == "ok":
++        await tg.answer_callback(cb_id, "در حال ساخت صداها…")
++        await _finish(d, ids, sel)
++        return
++    await tg.answer_callback(cb_id)
++
++
++async def _refresh(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
++    items = []
++    for pid in ids:
++        p = await store.queue_get(pid)
++        items.append({"id": pid, "text": (p or {}).get("text")})
++    settings = await store.get_settings(int(d["chat_id"]), None)
++    text, kb = _render(int(d["id"]), items, sel, str(settings.get("title") or d["chat_id"]))
++    try:
++        await handlers._tg().call(
++            "editMessageText",
++            chat_id=int(d["owner_id"]),
++            message_id=int(d["message_id"]),
++            text=text,
++            reply_markup=kb,
++        )
++    except Exception as exc:  # noqa: BLE001
++        print(f"[digest] به‌روزرسانی پیام خلاصه شکست خورد: {exc}")
++
++
++async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
++    did = int(d["id"])
++    chat_id = int(d["chat_id"])
++    await store.digest_update(did, status="done", selected=sorted(sel))
++    settings = await store.get_settings(chat_id, None)
++    done = 0
++    for pid in ids:
++        p = await store.queue_get(pid)
++        if not p or p.get("status") != "waiting":
++            continue
++        if pid not in sel or not p.get("text"):
++            await store.queue_set(pid, "dropped")
++            continue
++        try:
++            await handlers.send_post_audio(
++                chat_id, int(p["message_id"]), str(p["text"]), settings, p.get("opts") or {}
++            )
++            await store.queue_set(pid, "done")
++            done += 1
++        except Exception as exc:  # noqa: BLE001 — یک شکست نباید بقیه‌ی انتخاب‌ها را بخواباند
++            print(f"[digest] تبدیل پست {pid} شکست خورد: {exc}")
++            await store.queue_set(pid, "dropped")
++    try:
++        await handlers._tg().call(
++            "editMessageText",
++            chat_id=int(d["owner_id"]),
++            message_id=int(d["message_id"]),
++            text=f"✅ {done} پست از {len(sel)} پست انتخاب‌شده، صوتی شد.",
++        )
++    except Exception:  # noqa: BLE001
++        pass
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index a6ce19e..3f29075 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -217,6 +217,31 @@ async def _send_dialogue(chat_id, segments, mode, workdir: Path, reply_to, link)
+         await _tg().send_video(chat_id, video, caption=caption, reply_to=reply_to)
+ 
+ 
++async def send_post_audio(chat_id, reply_to, text: str, settings: dict, opts: dict) -> None:
++    """پست ذخیره‌شده را (با هشتگ‌های همان پست) صوتی/ویدیویی و ریپلای به خود پست می‌فرستد."""
++    mode = str(opts.get("mode") or settings.get("mode", "voice"))
++    voice_id = str(opts.get("voice_id") or settings.get("voice_id", "auto"))
++    prepared = textprep.prepare(text, voice_id)
++    if not prepared.text.strip():
++        return
++    link = textprep.post_link({"username": settings.get("username")}, reply_to)
++    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
++    try:
++        for i, chunk in enumerate(textprep.split_long(prepared.text, CFG.voice_max_chars), start=1):
++            synth = await engines.synthesize(chunk, voice_id, prepared.lang, workdir)
++            ogg = await media.to_voice(synth.path, workdir / f"post_{i}.ogg")
++            part = f" ({i})" if i > 1 else ""
++            if mode in ("voice", "both"):
++                cap = "🎙️ صوتی شد" + part + (f"\n{link}" if link else "")
++                await _tg().send_voice(chat_id, ogg, caption=cap, reply_to=reply_to)
++            if mode in ("video", "both"):
++                poster = media.render_poster(chunk[: CFG.max_chars], workdir / f"poster_{i}.png", prepared.lang, None)
++                video = await media.make_video(poster, ogg, workdir / f"post_{i}.mp4")
++                await _tg().send_video(chat_id, video, caption=("🎬 ویدیو" + part + (f"\n{link}" if link else "")), reply_to=reply_to)
++    finally:
++        shutil.rmtree(workdir, ignore_errors=True)
++
++
+ async def _send_listen(chat_id, reply_to, text: str, settings: dict) -> None:
+     """صدای یک پیام به درخواست کاربر (دکمه‌ی 🔊 بشنو)."""
+     voice_id = str(settings.get("voice_id", "auto"))
+@@ -318,6 +343,20 @@ async def handle_post(payload: dict[str, Any]) -> None:
+     # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
+     settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
+ 
++    # حالت «خلاصه‌ی پرسش»: پست جمع می‌شود و مالک هر چند ساعت انتخاب می‌کند
++    if settings.get("convert_mode") == "digest":
++        if payload.get("edit") or not text.strip():
++            return
++        from . import digest
++
++        await digest.enqueue(
++            chat_id,
++            int(message_id or 0),
++            text,
++            {k: v for k, v in directives.items() if k in ("mode", "voice_id", "dialog", "translate")},
++        )
++        return
++
+     # #بشنو: به‌جای ساختن صدا، متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود (صدا فقط بر درخواست)
+     if directives.get("listen") and text.strip():
+         await _tg().send_message(
+@@ -612,6 +651,7 @@ async def handle_command(payload: dict[str, Any]) -> None:
+             chat_id,
+             "🔐 حریم خصوصی Voicify\n\n"
+             "• متن پست‌ها ذخیره نمی‌شود؛ فقط زمان پردازش، تعداد نویسه و شناسه‌ی فایل ارسالی در آمار ثبت می‌شود.\n"
++            "• در حالت «خلاصه‌ی پرسش» متن پست‌های منتظر حداکثر ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود.\n"
+             "• فایل‌های صوتی و ویدیویی فقط برای ارسال ساخته می‌شوند و بعد از پردازش پاک می‌شوند.\n"
+             "• برای کنترل هر پست از هشتگ‌ها استفاده کنید: #بی‌صدا · #ویدیو · #متن",
+             reply_to=reply_to,
+@@ -808,6 +848,12 @@ async def handle_callback(payload: dict[str, Any]) -> None:
+     message_id = payload.get("message_id")
+     sender = (payload.get("from") or {}).get("id")
+ 
++    if data.startswith("dg:"):
++        from . import digest
++
++        await digest.on_callback(payload)
++        return
++
+     if data == "listen" and message_id:
+         await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
+         listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
+@@ -843,6 +889,13 @@ async def handle_callback(payload: dict[str, Any]) -> None:
+         await _tg().answer_callback(cb_id, "🔒 فقط مدیر ربات می‌تواند تنظیمات را تغییر دهد.", alert=True)
+         return
+ 
++    if section == "conv":
++        new_mode = "auto" if settings.get("convert_mode") == "digest" else "digest"
++        settings = await store.put_settings(_settings_target(chat), {"convert_mode": new_mode}, meta=_meta(chat, payload))
++        await _tg().answer_callback(cb_id, "حالت: " + ("خلاصه‌ی پرسش" if new_mode == "digest" else "خودکار"))
++        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
++        return
++
+     if section == "close":
+         await _tg().answer_callback(cb_id)
+         try:
+diff --git a/service/app/settings_ui.py b/service/app/settings_ui.py
+index 214e98e..eadeb0c 100644
+--- a/service/app/settings_ui.py
++++ b/service/app/settings_ui.py
+@@ -71,6 +71,10 @@ def kb_main(s: dict[str, Any]) -> dict[str, Any]:
+             _btn(f"🔁 ادیت پست: {'✅' if s.get('edit_updates') else '❌'}", "cfg:toggle:edit_updates"),
+             _btn(f"🚦 {'✅ فعال' if s.get('enabled') else '❌ غیرفعال'}", "cfg:toggle:enabled"),
+         ],
++        [_btn(
++            "🗓 تبدیل: " + ("خلاصه‌ی پرسش" if s.get("convert_mode") == "digest" else "خودکار"),
++            "cfg:conv:toggle",
++        )],
+         [_btn("❌ بستن", "cfg:close")],
+     ]
+     return {"inline_keyboard": rows}
+diff --git a/service/app/store.py b/service/app/store.py
+index 9726bd7..baa3562 100644
+--- a/service/app/store.py
++++ b/service/app/store.py
+@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
+     "daily_limit": 0,
+     "translate": 0,
+     "enabled": 1,
++    "convert_mode": "auto",
+ }
+ 
+ _lock = threading.Lock()
+@@ -61,6 +62,8 @@ def _db() -> sqlite3.Connection:
+               daily_limit INTEGER NOT NULL DEFAULT 0,
+               translate   INTEGER NOT NULL DEFAULT 0,
+               enabled     INTEGER NOT NULL DEFAULT 1,
++              convert_mode TEXT NOT NULL DEFAULT 'auto',
++              added_by    INTEGER,
+               updated_at  TEXT
+             );
+             CREATE TABLE IF NOT EXISTS usage_daily (
+@@ -69,6 +72,25 @@ def _db() -> sqlite3.Connection:
+               count   INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (chat_id, day)
+             );
++            CREATE TABLE IF NOT EXISTS pending_posts (
++              id         INTEGER PRIMARY KEY AUTOINCREMENT,
++              chat_id    INTEGER NOT NULL,
++              message_id INTEGER NOT NULL,
++              text       TEXT,
++              opts       TEXT NOT NULL DEFAULT '{}',
++              status     TEXT NOT NULL DEFAULT 'waiting',
++              created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
++            CREATE TABLE IF NOT EXISTS digests (
++              id         INTEGER PRIMARY KEY AUTOINCREMENT,
++              chat_id    INTEGER NOT NULL,
++              owner_id   INTEGER NOT NULL,
++              message_id INTEGER,
++              ids        TEXT NOT NULL DEFAULT '[]',
++              selected   TEXT NOT NULL DEFAULT '[]',
++              status     TEXT NOT NULL DEFAULT 'open',
++              created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
+             CREATE TABLE IF NOT EXISTS kv (
+               k TEXT PRIMARY KEY,
+               v TEXT
+@@ -172,8 +194,8 @@ async def put_settings(
+         row = conn.execute("SELECT 1 FROM channels WHERE chat_id = ?", (chat_id,)).fetchone()
+         if row is None:
+             conn.execute(
+-                "INSERT INTO channels (chat_id, username, title) VALUES (?, ?, ?)",
+-                (chat_id, (meta or {}).get("username"), (meta or {}).get("title")),
++                "INSERT INTO channels (chat_id, username, title, added_by) VALUES (?, ?, ?, ?)",
++                (chat_id, (meta or {}).get("username"), (meta or {}).get("title"), (meta or {}).get("added_by")),
+             )
+         if patch:
+             sets = ", ".join(f"{k} = ?" for k in patch)
+@@ -528,3 +550,179 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
+ async def close() -> None:
+     if _http is not None:
+         await _http.aclose()
++
++
++# ─────────────────────────────────────────────────────────────
++# ۳) صف پست‌های منتظر تصمیم و خلاصه‌ی پرسش (حالت convert_mode = digest)
++# ─────────────────────────────────────────────────────────────
++
++async def _api(method: str, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None) -> Any:
++    r = await _client().request(
++        method,
++        f"{CFG.worker_api_url}{path}",
++        json=body,
++        params=params,
++        headers={"x-internal-token": CFG.worker_internal_token},
++    )
++    r.raise_for_status()
++    return r.json()
++
++
++def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
++    if row is None:
++        return None
++    d = {k: row[k] for k in row.keys()}
++    for key in ("ids", "selected", "opts"):
++        if key in d and isinstance(d[key], str):
++            try:
++                d[key] = json.loads(d[key])
++            except ValueError:
++                d[key] = [] if key != "opts" else {}
++    return d
++
++
++async def queue_add(chat_id: int, message_id: int, text: str, opts: dict[str, Any]) -> None:
++    if PRODUCTION_MODE:
++        await _api("POST", "/api/pending", {"chat_id": chat_id, "message_id": message_id, "text": text, "opts": opts})
++        return
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "INSERT INTO pending_posts (chat_id, message_id, text, opts) VALUES (?, ?, ?, ?)",
++            (chat_id, message_id, text, json.dumps(opts)),
++        )
++        conn.commit()
++
++
++async def queue_list(chat_id: int, status: str = "waiting") -> list[dict[str, Any]]:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/pending", params={"status": status, "chat": chat_id})
++        return [_row_dict(i) for i in data.get("items", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute(
++            "SELECT * FROM pending_posts WHERE chat_id = ? AND status = ? ORDER BY id", (chat_id, status)
++        ).fetchall()
++    return [_row(r) for r in rows]  # type: ignore[misc]
++
++
++async def queue_chats(status: str = "waiting") -> list[int]:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/pending/chats", params={"status": status})
++        return [int(c) for c in data.get("chats", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute("SELECT DISTINCT chat_id FROM pending_posts WHERE status = ?", (status,)).fetchall()
++    return [int(r["chat_id"]) for r in rows]
++
++
++async def queue_get(pid: int) -> dict[str, Any] | None:
++    if PRODUCTION_MODE:
++        data = await _api("GET", f"/api/pending/{pid}")
++        return _row_dict(data.get("item")) if data.get("item") else None
++    conn = _db()
++    with _lock:
++        return _row(conn.execute("SELECT * FROM pending_posts WHERE id = ?", (pid,)).fetchone())
++
++
++async def queue_set(pid: int, status: str) -> None:
++    """وضعیت پست را عوض می‌کند؛ برای وضعیت نهایی متن هم پاک می‌شود."""
++    if PRODUCTION_MODE:
++        await _api("PUT", f"/api/pending/{pid}", {"status": status})
++        return
++    conn = _db()
++    with _lock:
++        if status in ("done", "dropped"):
++            conn.execute("UPDATE pending_posts SET status = ?, text = NULL WHERE id = ?", (status, pid))
++        else:
++            conn.execute("UPDATE pending_posts SET status = ? WHERE id = ?", (status, pid))
++        conn.commit()
++
++
++async def queue_expire(minutes: int) -> None:
++    if PRODUCTION_MODE:
++        await _api("POST", "/api/pending/expire", params={"min": minutes})
++        return
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "UPDATE pending_posts SET status = 'dropped', text = NULL WHERE status = 'waiting' "
++            "AND created_at < datetime('now', ?)",
++            (f"-{minutes} minutes",),
++        )
++        conn.commit()
++
++
++async def digest_create(chat_id: int, owner_id: int, ids: list[int]) -> int | None:
++    if PRODUCTION_MODE:
++        data = await _api("POST", "/api/digests", {"chat_id": chat_id, "owner_id": owner_id, "ids": ids})
++        return data.get("id")
++    conn = _db()
++    with _lock:
++        cur = conn.execute(
++            "INSERT INTO digests (chat_id, owner_id, ids) VALUES (?, ?, ?)",
++            (chat_id, owner_id, json.dumps(ids)),
++        )
++        conn.commit()
++        return int(cur.lastrowid or 0) or None
++
++
++async def digest_get(did: int) -> dict[str, Any] | None:
++    if PRODUCTION_MODE:
++        data = await _api("GET", f"/api/digests/{did}")
++        return _row_dict(data.get("item")) if data.get("item") else None
++    conn = _db()
++    with _lock:
++        return _row(conn.execute("SELECT * FROM digests WHERE id = ?", (did,)).fetchone())
++
++
++async def digest_list(status: str = "open") -> list[dict[str, Any]]:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/digests", params={"status": status})
++        return [_row_dict(i) for i in data.get("items", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute("SELECT * FROM digests WHERE status = ? ORDER BY id", (status,)).fetchall()
++    return [_row(r) for r in rows]  # type: ignore[misc]
++
++
++async def digest_last_at(chat_id: int) -> str | None:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/digests/last", params={"chat": chat_id})
++        return data.get("created_at")
++    conn = _db()
++    with _lock:
++        row = conn.execute(
++            "SELECT created_at FROM digests WHERE chat_id = ? ORDER BY id DESC LIMIT 1", (chat_id,)
++        ).fetchone()
++    return row["created_at"] if row else None
++
++
++async def digest_update(did: int, **fields: Any) -> None:
++    if PRODUCTION_MODE:
++        await _api("PUT", f"/api/digests/{did}", fields)
++        return
++    conn = _db()
++    with _lock:
++        for key, value in fields.items():
++            if key in ("status", "message_id"):
++                conn.execute(f"UPDATE digests SET {key} = ? WHERE id = ?", (value, did))
++            elif key == "selected":
++                conn.execute("UPDATE digests SET selected = ? WHERE id = ?", (json.dumps(value), did))
++        conn.commit()
++
++
++def _row_dict(d: dict[str, Any] | None) -> dict[str, Any]:
++    d = dict(d or {})
++    for key in ("ids", "selected"):
++        if isinstance(d.get(key), str):
++            try:
++                d[key] = json.loads(d[key])
++            except ValueError:
++                d[key] = []
++    if isinstance(d.get("opts"), str):
++        try:
++            d["opts"] = json.loads(d["opts"])
++        except ValueError:
++            d["opts"] = {}
++    return d
+diff --git a/worker/schema.sql b/worker/schema.sql
+index 0ea9190..ed6eb76 100644
+--- a/worker/schema.sql
++++ b/worker/schema.sql
+@@ -52,6 +52,32 @@ CREATE TABLE IF NOT EXISTS usage_daily (
+   PRIMARY KEY (chat_id, day)
+ );
+ 
++-- حالت «خلاصه‌ی پرسش»: پست‌های جدیدِ منتظرِ تصمیم مالک
++-- (هر متن فقط تا ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود)
++ALTER TABLE channels ADD COLUMN convert_mode TEXT NOT NULL DEFAULT 'auto';
++
++CREATE TABLE IF NOT EXISTS pending_posts (
++  id          INTEGER PRIMARY KEY AUTOINCREMENT,
++  chat_id     INTEGER NOT NULL,
++  message_id  INTEGER NOT NULL,
++  text        TEXT,
++  opts        TEXT NOT NULL DEFAULT '{}',
++  status      TEXT NOT NULL DEFAULT 'waiting',   -- waiting | done | dropped
++  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
++);
++CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_posts(status, chat_id);
++
++CREATE TABLE IF NOT EXISTS digests (
++  id          INTEGER PRIMARY KEY AUTOINCREMENT,
++  chat_id     INTEGER NOT NULL,
++  owner_id    INTEGER NOT NULL,
++  message_id  INTEGER,                            -- پیام خصوصی خلاصه در چت مالک
++  ids         TEXT NOT NULL DEFAULT '[]',         -- شناسه‌ی پست‌های منتظر
++  selected    TEXT NOT NULL DEFAULT '[]',         -- انتخاب فعلی مالک
++  status      TEXT NOT NULL DEFAULT 'open',       -- open | done | expired
++  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
++);
++
+ -- تنظیمات زنده‌ی سرویس (سقف‌ها، پیام خصوصی) — از پنل /admin تغییر می‌کند
+ CREATE TABLE IF NOT EXISTS kv (
+   k TEXT PRIMARY KEY,
+diff --git a/worker/src/index.ts b/worker/src/index.ts
+index bf39199..74667b1 100644
+--- a/worker/src/index.ts
++++ b/worker/src/index.ts
+@@ -186,6 +186,117 @@ export default {
+           return json({ ok: true });
+         }
+ 
++        // ── صف پست‌ها و خلاصه‌ی پرسش (حالت convert_mode = digest) ──
++        if (url.pathname === "/api/pending" && request.method === "POST") {
++          const b = (await request.json()) as { chat_id: number; message_id: number; text: string; opts?: unknown };
++          const r = await env.DB.prepare(
++            "INSERT INTO pending_posts (chat_id, message_id, text, opts) VALUES (?, ?, ?, ?) RETURNING id"
++          )
++            .bind(b.chat_id, b.message_id, b.text, JSON.stringify(b.opts ?? {}))
++            .first<{ id: number }>();
++          return json({ ok: true, id: r?.id ?? null });
++        }
++        if (url.pathname === "/api/pending/chats" && request.method === "GET") {
++          const status = url.searchParams.get("status") ?? "waiting";
++          const rows = await env.DB.prepare("SELECT DISTINCT chat_id FROM pending_posts WHERE status = ?")
++            .bind(status)
++            .all<{ chat_id: number }>();
++          return json({ chats: (rows.results ?? []).map((r) => r.chat_id) });
++        }
++        if (url.pathname === "/api/pending/expire" && request.method === "POST") {
++          const minutes = Number(url.searchParams.get("min") ?? "180");
++          await env.DB.prepare(
++            "UPDATE pending_posts SET status = 'dropped', text = NULL WHERE status = 'waiting' AND created_at < datetime('now', ?)"
++          )
++            .bind(`-${minutes} minutes`)
++            .run();
++          return json({ ok: true });
++        }
++        const pm = url.pathname.match(/^\/api\/pending\/(\d+)$/);
++        if (pm) {
++          const id = Number(pm[1]);
++          if (request.method === "GET") {
++            const row = await env.DB.prepare(
++              "SELECT id, chat_id, message_id, text, opts, status FROM pending_posts WHERE id = ?"
++            )
++              .bind(id)
++              .first();
++            return json({ item: row ?? null });
++          }
++          if (request.method === "PUT") {
++            const b = (await request.json()) as { status: string };
++            const final = b.status === "done" || b.status === "dropped";
++            await env.DB.prepare(
++              `UPDATE pending_posts SET status = ?${final ? ", text = NULL" : ""} WHERE id = ?`
++            )
++              .bind(b.status, id)
++              .run();
++            return json({ ok: true });
++          }
++        }
++        if (url.pathname === "/api/pending" && request.method === "GET") {
++          const status = url.searchParams.get("status") ?? "waiting";
++          const chat = Number(url.searchParams.get("chat") ?? "0");
++          const rows = await env.DB.prepare(
++            "SELECT id, chat_id, message_id, text, opts, status, created_at FROM pending_posts WHERE status = ? AND chat_id = ? ORDER BY id"
++          )
++            .bind(status, chat)
++            .all();
++          return json({ items: rows.results ?? [] });
++        }
++
++        if (url.pathname === "/api/digests" && request.method === "POST") {
++          const b = (await request.json()) as { chat_id: number; owner_id: number; ids: number[] };
++          const r = await env.DB.prepare(
++            "INSERT INTO digests (chat_id, owner_id, ids) VALUES (?, ?, ?) RETURNING id"
++          )
++            .bind(b.chat_id, b.owner_id, JSON.stringify(b.ids))
++            .first<{ id: number }>();
++          return json({ ok: true, id: r?.id ?? null });
++        }
++        if (url.pathname === "/api/digests" && request.method === "GET") {
++          const status = url.searchParams.get("status") ?? "open";
++          const rows = await env.DB.prepare("SELECT * FROM digests WHERE status = ? ORDER BY id")
++            .bind(status)
++            .all();
++          return json({ items: rows.results ?? [] });
++        }
++        if (url.pathname === "/api/digests/last" && request.method === "GET") {
++          const chat = Number(url.searchParams.get("chat") ?? "0");
++          const row = await env.DB.prepare(
++            "SELECT created_at FROM digests WHERE chat_id = ? ORDER BY id DESC LIMIT 1"
++          )
++            .bind(chat)
++            .first<{ created_at: string }>();
++          return json({ created_at: row?.created_at ?? null });
++        }
++        const dm = url.pathname.match(/^\/api\/digests\/(\d+)$/);
++        if (dm) {
++          const id = Number(dm[1]);
++          if (request.method === "GET") {
++            const row = await env.DB.prepare("SELECT * FROM digests WHERE id = ?").bind(id).first();
++            return json({ item: row ?? null });
++          }
++          if (request.method === "PUT") {
++            const b = (await request.json()) as {
++              status?: string;
++              message_id?: number;
++              selected?: number[];
++            };
++            const sets: string[] = [];
++            const binds: unknown[] = [];
++            if (b.status !== undefined) { sets.push("status = ?"); binds.push(b.status); }
++            if (b.message_id !== undefined) { sets.push("message_id = ?"); binds.push(b.message_id); }
++            if (b.selected !== undefined) { sets.push("selected = ?"); binds.push(JSON.stringify(b.selected)); }
++            if (sets.length) {
++              await env.DB.prepare(`UPDATE digests SET ${sets.join(", ")} WHERE id = ?`)
++                .bind(...binds, id)
++                .run();
++            }
++            return json({ ok: true });
++          }
++        }
++
+         // تنظیمات زنده (مثلاً سقف‌ها و پیام خصوصی از پنل /admin)
+         const kvm = url.pathname.match(/^\/api\/kv\/([\w-]{1,64})$/);
+         if (kvm) {
+diff --git a/worker/src/settings.ts b/worker/src/settings.ts
+index 6334d45..d338f32 100644
+--- a/worker/src/settings.ts
++++ b/worker/src/settings.ts
+@@ -10,6 +10,7 @@ export const DEFAULTS = {
+   daily_limit: 0,
+   translate: 0,
+   enabled: 1,
++  convert_mode: "auto",
+ } as const;
+ 
+ export type ChannelSettings = typeof DEFAULTS & {
+@@ -22,7 +23,7 @@ export type ChannelSettings = typeof DEFAULTS & {
+ };
+ 
+ const SELECT = `SELECT chat_id, username, title, mode, voice_id, summarize, music,
+-  edit_updates, daily_limit, translate, enabled, added_by, created_at, updated_at
++  edit_updates, daily_limit, translate, enabled, convert_mode, added_by, created_at, updated_at
+   FROM channels WHERE chat_id = ?`;
+ 
+ function withDefaults(row: Record<string, unknown> | null, chatId: number): ChannelSettings {
+-- 
+2.43.0
+

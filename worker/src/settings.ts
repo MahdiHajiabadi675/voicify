@@ -10,6 +10,7 @@ export const DEFAULTS = {
   daily_limit: 0,
   translate: 0,
   enabled: 1,
+  convert_mode: "auto",
 } as const;
 
 export type ChannelSettings = typeof DEFAULTS & {
@@ -22,7 +23,7 @@ export type ChannelSettings = typeof DEFAULTS & {
 };
 
 const SELECT = `SELECT chat_id, username, title, mode, voice_id, summarize, music,
-  edit_updates, daily_limit, translate, enabled, added_by, created_at, updated_at
+  edit_updates, daily_limit, translate, enabled, convert_mode, added_by, created_at, updated_at
   FROM channels WHERE chat_id = ?`;
 
 function withDefaults(row: Record<string, unknown> | null, chatId: number): ChannelSettings {

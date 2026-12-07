@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
     "daily_limit": 0,
     "translate": 0,
     "enabled": 1,
+    "convert_mode": "auto",
 }
 
 _lock = threading.Lock()
@@ -61,6 +62,8 @@ def _db() -> sqlite3.Connection:
               daily_limit INTEGER NOT NULL DEFAULT 0,
               translate   INTEGER NOT NULL DEFAULT 0,
               enabled     INTEGER NOT NULL DEFAULT 1,
+              convert_mode TEXT NOT NULL DEFAULT 'auto',
+              added_by    INTEGER,
               updated_at  TEXT
             );
             CREATE TABLE IF NOT EXISTS usage_daily (
@@ -68,6 +71,25 @@ def _db() -> sqlite3.Connection:
               day     TEXT NOT NULL,
               count   INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (chat_id, day)
+            );
+            CREATE TABLE IF NOT EXISTS pending_posts (
+              id         INTEGER PRIMARY KEY AUTOINCREMENT,
+              chat_id    INTEGER NOT NULL,
+              message_id INTEGER NOT NULL,
+              text       TEXT,
+              opts       TEXT NOT NULL DEFAULT '{}',
+              status     TEXT NOT NULL DEFAULT 'waiting',
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS digests (
+              id         INTEGER PRIMARY KEY AUTOINCREMENT,
+              chat_id    INTEGER NOT NULL,
+              owner_id   INTEGER NOT NULL,
+              message_id INTEGER,
+              ids        TEXT NOT NULL DEFAULT '[]',
+              selected   TEXT NOT NULL DEFAULT '[]',
+              status     TEXT NOT NULL DEFAULT 'open',
+              created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             CREATE TABLE IF NOT EXISTS kv (
               k TEXT PRIMARY KEY,
@@ -172,8 +194,8 @@ async def put_settings(
         row = conn.execute("SELECT 1 FROM channels WHERE chat_id = ?", (chat_id,)).fetchone()
         if row is None:
             conn.execute(
-                "INSERT INTO channels (chat_id, username, title) VALUES (?, ?, ?)",
-                (chat_id, (meta or {}).get("username"), (meta or {}).get("title")),
+                "INSERT INTO channels (chat_id, username, title, added_by) VALUES (?, ?, ?, ?)",
+                (chat_id, (meta or {}).get("username"), (meta or {}).get("title"), (meta or {}).get("added_by")),
             )
         if patch:
             sets = ", ".join(f"{k} = ?" for k in patch)
@@ -528,3 +550,179 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
 async def close() -> None:
     if _http is not None:
         await _http.aclose()
+
+
+# ─────────────────────────────────────────────────────────────
+# ۳) صف پست‌های منتظر تصمیم و خلاصه‌ی پرسش (حالت convert_mode = digest)
+# ─────────────────────────────────────────────────────────────
+
+async def _api(method: str, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None) -> Any:
+    r = await _client().request(
+        method,
+        f"{CFG.worker_api_url}{path}",
+        json=body,
+        params=params,
+        headers={"x-internal-token": CFG.worker_internal_token},
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    d = {k: row[k] for k in row.keys()}
+    for key in ("ids", "selected", "opts"):
+        if key in d and isinstance(d[key], str):
+            try:
+                d[key] = json.loads(d[key])
+            except ValueError:
+                d[key] = [] if key != "opts" else {}
+    return d
+
+
+async def queue_add(chat_id: int, message_id: int, text: str, opts: dict[str, Any]) -> None:
+    if PRODUCTION_MODE:
+        await _api("POST", "/api/pending", {"chat_id": chat_id, "message_id": message_id, "text": text, "opts": opts})
+        return
+    conn = _db()
+    with _lock:
+        conn.execute(
+            "INSERT INTO pending_posts (chat_id, message_id, text, opts) VALUES (?, ?, ?, ?)",
+            (chat_id, message_id, text, json.dumps(opts)),
+        )
+        conn.commit()
+
+
+async def queue_list(chat_id: int, status: str = "waiting") -> list[dict[str, Any]]:
+    if PRODUCTION_MODE:
+        data = await _api("GET", "/api/pending", params={"status": status, "chat": chat_id})
+        return [_row_dict(i) for i in data.get("items", [])]
+    conn = _db()
+    with _lock:
+        rows = conn.execute(
+            "SELECT * FROM pending_posts WHERE chat_id = ? AND status = ? ORDER BY id", (chat_id, status)
+        ).fetchall()
+    return [_row(r) for r in rows]  # type: ignore[misc]
+
+
+async def queue_chats(status: str = "waiting") -> list[int]:
+    if PRODUCTION_MODE:
+        data = await _api("GET", "/api/pending/chats", params={"status": status})
+        return [int(c) for c in data.get("chats", [])]
+    conn = _db()
+    with _lock:
+        rows = conn.execute("SELECT DISTINCT chat_id FROM pending_posts WHERE status = ?", (status,)).fetchall()
+    return [int(r["chat_id"]) for r in rows]
+
+
+async def queue_get(pid: int) -> dict[str, Any] | None:
+    if PRODUCTION_MODE:
+        data = await _api("GET", f"/api/pending/{pid}")
+        return _row_dict(data.get("item")) if data.get("item") else None
+    conn = _db()
+    with _lock:
+        return _row(conn.execute("SELECT * FROM pending_posts WHERE id = ?", (pid,)).fetchone())
+
+
+async def queue_set(pid: int, status: str) -> None:
+    """وضعیت پست را عوض می‌کند؛ برای وضعیت نهایی متن هم پاک می‌شود."""
+    if PRODUCTION_MODE:
+        await _api("PUT", f"/api/pending/{pid}", {"status": status})
+        return
+    conn = _db()
+    with _lock:
+        if status in ("done", "dropped"):
+            conn.execute("UPDATE pending_posts SET status = ?, text = NULL WHERE id = ?", (status, pid))
+        else:
+            conn.execute("UPDATE pending_posts SET status = ? WHERE id = ?", (status, pid))
+        conn.commit()
+
+
+async def queue_expire(minutes: int) -> None:
+    if PRODUCTION_MODE:
+        await _api("POST", "/api/pending/expire", params={"min": minutes})
+        return
+    conn = _db()
+    with _lock:
+        conn.execute(
+            "UPDATE pending_posts SET status = 'dropped', text = NULL WHERE status = 'waiting' "
+            "AND created_at < datetime('now', ?)",
+            (f"-{minutes} minutes",),
+        )
+        conn.commit()
+
+
+async def digest_create(chat_id: int, owner_id: int, ids: list[int]) -> int | None:
+    if PRODUCTION_MODE:
+        data = await _api("POST", "/api/digests", {"chat_id": chat_id, "owner_id": owner_id, "ids": ids})
+        return data.get("id")
+    conn = _db()
+    with _lock:
+        cur = conn.execute(
+            "INSERT INTO digests (chat_id, owner_id, ids) VALUES (?, ?, ?)",
+            (chat_id, owner_id, json.dumps(ids)),
+        )
+        conn.commit()
+        return int(cur.lastrowid or 0) or None
+
+
+async def digest_get(did: int) -> dict[str, Any] | None:
+    if PRODUCTION_MODE:
+        data = await _api("GET", f"/api/digests/{did}")
+        return _row_dict(data.get("item")) if data.get("item") else None
+    conn = _db()
+    with _lock:
+        return _row(conn.execute("SELECT * FROM digests WHERE id = ?", (did,)).fetchone())
+
+
+async def digest_list(status: str = "open") -> list[dict[str, Any]]:
+    if PRODUCTION_MODE:
+        data = await _api("GET", "/api/digests", params={"status": status})
+        return [_row_dict(i) for i in data.get("items", [])]
+    conn = _db()
+    with _lock:
+        rows = conn.execute("SELECT * FROM digests WHERE status = ? ORDER BY id", (status,)).fetchall()
+    return [_row(r) for r in rows]  # type: ignore[misc]
+
+
+async def digest_last_at(chat_id: int) -> str | None:
+    if PRODUCTION_MODE:
+        data = await _api("GET", "/api/digests/last", params={"chat": chat_id})
+        return data.get("created_at")
+    conn = _db()
+    with _lock:
+        row = conn.execute(
+            "SELECT created_at FROM digests WHERE chat_id = ? ORDER BY id DESC LIMIT 1", (chat_id,)
+        ).fetchone()
+    return row["created_at"] if row else None
+
+
+async def digest_update(did: int, **fields: Any) -> None:
+    if PRODUCTION_MODE:
+        await _api("PUT", f"/api/digests/{did}", fields)
+        return
+    conn = _db()
+    with _lock:
+        for key, value in fields.items():
+            if key in ("status", "message_id"):
+                conn.execute(f"UPDATE digests SET {key} = ? WHERE id = ?", (value, did))
+            elif key == "selected":
+                conn.execute("UPDATE digests SET selected = ? WHERE id = ?", (json.dumps(value), did))
+        conn.commit()
+
+
+def _row_dict(d: dict[str, Any] | None) -> dict[str, Any]:
+    d = dict(d or {})
+    for key in ("ids", "selected"):
+        if isinstance(d.get(key), str):
+            try:
+                d[key] = json.loads(d[key])
+            except ValueError:
+                d[key] = []
+    if isinstance(d.get("opts"), str):
+        try:
+            d["opts"] = json.loads(d["opts"])
+        except ValueError:
+            d["opts"] = {}
+    return d
