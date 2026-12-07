@@ -158,7 +158,7 @@ voicify/
 |---|---|
 | `/settings` | پنل تنظیمات با دکمه‌های شیشه‌ای |
 | `/mode voice` \| `video` \| `both` | نوع خروجی |
-| `/voice fa-dilara` \| `fa-dilara-slow` \| `fa-dilara-deep` \| `fa-farid` \| `auto` | انتخاب صدا |
+| `/voice fa-dilara` \| `fa-dilara-slow` \| `fa-dilara-deep` \| `fa-dilara-bright` \| `fa-farid` \| `fa-farid-slow` \| `fa-farid-deep` \| `auto` | انتخاب صدا |
 | `/summarize on` | خلاصه‌سازی متن‌های بلند |
 | `/music on` | موسیقی پس‌زمینه |
 | `/limit 30` | سقف روزانه تبدیل (۰ = نامحدود) |

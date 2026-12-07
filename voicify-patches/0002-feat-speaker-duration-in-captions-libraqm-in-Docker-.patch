@@ -1,0 +1,142 @@
+From bf09050f389ea447829d0c2b4b8ae761260d821c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 22:17:30 +0330
+Subject: [PATCH 2/2] feat: speaker/duration in captions, libraqm in Docker,
+ Persian render test
+
+- handlers: caption shows speaker name and duration for voice and video posts
+- Dockerfile: install libraqm0 so Pillow uses complex-text layout
+- scripts/test_fa_render.py: regression test for Persian shaping/direction
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ scripts/test_fa_render.py | 58 +++++++++++++++++++++++++++++++++++++++
+ service/Dockerfile        |  2 +-
+ service/app/handlers.py   | 25 +++++++++++++++++
+ 3 files changed, 84 insertions(+), 1 deletion(-)
+ create mode 100644 scripts/test_fa_render.py
+
+diff --git a/scripts/test_fa_render.py b/scripts/test_fa_render.py
+new file mode 100644
+index 0000000..2197687
+--- /dev/null
++++ b/scripts/test_fa_render.py
+@@ -0,0 +1,58 @@
++"""تست رگرسیون رندر متن فارسی روی ویدیو.
++
++باگ قدیمی: وقتی Pillow با raqm کار می‌کند، اجرای arabic-reshaper + bidi
++روی متن، حروف را دوبار شکل‌دهی می‌کرد و نتیجه «کلمه‌کلمه و برعکس» بود.
++
++اجرا:  python scripts/test_fa_render.py   (از ریشه‌ی ریپو)
++"""
++from __future__ import annotations
++
++import sys
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import media  # noqa: E402
++
++FAILS: list[str] = []
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++SAMPLE = "سلام دوستان! امروز دربارهٔ تبدیل متن به صدا صحبت می‌کنیم."
++
++print("شکل‌دهی:")
++shaped = media._shape(SAMPLE)
++if media._HAS_RAQM:
++    # با raqm، متن نباید دستکاری شود (Pillow خودش شکل‌دهی می‌کند)
++    check("raqm فعال: متن دست‌نخورده می‌ماند", shaped == SAMPLE, shaped[:40])
++else:
++    check("بدون raqm: متن شکل‌دهی می‌شود", shaped != SAMPLE)
++
++print("جهت متن:")
++opts = media._opts(SAMPLE)
++if media._HAS_RAQM:
++    check("raqm: جهت rtl تنظیم شده", opts.get("direction") == "rtl", opts)
++else:
++    check("بدون raqm: پارامتر جهت استفاده نمی‌شود", opts == {}, opts)
++
++print("چیدمان خطوط:")
++layout = media.prepare_layout(SAMPLE * 3, "fa")
++check("متن به چند خط شکسته شده", len(layout.raw_lines) > 1, layout.raw_lines)
++check("چیدمان راست‌به‌چپ است", layout.rtl is True)
++
++print("زمان‌بندی کاراوکه:")
++words = [{"text": w, "start": i * 0.4, "end": i * 0.4 + 0.35} for i, w in enumerate(SAMPLE.split())]
++timings = media._line_timings(SAMPLE, layout.raw_lines[:1], words)
++check("خط اول زمان شروع دارد", bool(timings) and timings[0][0] == 0.0, timings)
++
++print()
++if FAILS:
++    print(f"❌ {len(FAILS)} تست ناموفق")
++    sys.exit(1)
++print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/service/Dockerfile b/service/Dockerfile
+index 9ce790c..32e9fb7 100644
+--- a/service/Dockerfile
++++ b/service/Dockerfile
+@@ -2,7 +2,7 @@ FROM python:3.12-slim
+ 
+ # ffmpeg (تبدیل صدا/ویدیو) + curl/unzip (دانلود فونت) + فونت پایه
+ RUN apt-get update && apt-get install -y --no-install-recommends \
+-    ffmpeg curl unzip fonts-dejavu-core \
++    ffmpeg curl unzip fonts-dejavu-core libraqm0 \
+     && rm -rf /var/lib/apt/lists/*
+ 
+ WORKDIR /app
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index 7bc3075..eea04c3 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -165,6 +165,28 @@ async def _can_manage(chat: dict, payload: dict) -> bool:
+ # پست کانال → صدا (ویدیو)
+ # ─────────────────────────────────────────────────────────────
+ 
++
++_VOICE_NAMES = {
++    "fa-IR-DilaraNeural": "دیلرا",
++    "fa-IR-FaridNeural": "فرید",
++    "en-US-JennyNeural": "Jenny",
++    "en-US-AriaNeural": "Aria",
++    "en-US-GuyNeural": "Guy",
++}
++
++
++async def _voice_info(voice: str, media_path) -> str:
++    """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
++    name = _VOICE_NAMES.get(voice, voice or "")
++    secs = int(round(await media.duration(media_path)))
++    parts = []
++    if name:
++        parts.append(f"🗣️ {name}")
++    if secs:
++        parts.append(f"⏱ {secs // 60}:{secs % 60:02d}")
++    return " · ".join(parts)
++
++
+ async def handle_post(payload: dict[str, Any]) -> None:
+     chat = payload.get("chat") or {}
+     chat_id = int(chat.get("id", 0))
+@@ -293,6 +315,9 @@ async def handle_post(payload: dict[str, Any]) -> None:
+                         poster, voice_path, workdir / f"video_{i}.mp4"
+                     )
+                 caption = chunk[:900]
++                info = await _voice_info(synth.voice, video_path)
++                if info:
++                    caption = f"{info}\n{caption}"[:1000]
+                 if len(chunks) > 1:
+                     caption = f"قسمت {i}/{len(chunks)}\n{caption}"
+                 if link:
+-- 
+2.43.0
+

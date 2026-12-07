@@ -1,0 +1,225 @@
+From 90d7a34aa9ef04ca244f7a1da96a740dd4918456 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 22:15:01 +0330
+Subject: [PATCH 1/2] fix: Persian video text shaping with raqm; add Persian
+ voice presets
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- media: when Pillow has libraqm, skip arabic-reshaper/bidi (double
+  shaping produced scrambled, word-by-word text) and render with
+  direction="rtl". Fall back to reshaper+bidi only without raqm.
+- media: strip the "…" truncation marker before karaoke line timing lookup.
+- engines/settings/docs: add fa-dilara-bright, fa-farid-slow, fa-farid-deep
+  presets (rate/pitch variants of the existing Persian neural voices).
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ README.md                   |  2 +-
+ scripts/tts_demo.py         |  2 +-
+ service/app/engines/edge.py |  9 ++++++++
+ service/app/media.py        | 44 +++++++++++++++++++++++++++----------
+ service/app/settings_ui.py  |  5 ++++-
+ 5 files changed, 48 insertions(+), 14 deletions(-)
+
+diff --git a/README.md b/README.md
+index 7aede9c..5b1ac61 100644
+--- a/README.md
++++ b/README.md
+@@ -158,7 +158,7 @@ voicify/
+ |---|---|
+ | `/settings` | پنل تنظیمات با دکمه‌های شیشه‌ای |
+ | `/mode voice` \| `video` \| `both` | نوع خروجی |
+-| `/voice fa-dilara` \| `fa-dilara-slow` \| `fa-dilara-deep` \| `fa-farid` \| `auto` | انتخاب صدا |
++| `/voice fa-dilara` \| `fa-dilara-slow` \| `fa-dilara-deep` \| `fa-dilara-bright` \| `fa-farid` \| `fa-farid-slow` \| `fa-farid-deep` \| `auto` | انتخاب صدا |
+ | `/summarize on` | خلاصه‌سازی متن‌های بلند |
+ | `/music on` | موسیقی پس‌زمینه |
+ | `/limit 30` | سقف روزانه تبدیل (۰ = نامحدود) |
+diff --git a/scripts/tts_demo.py b/scripts/tts_demo.py
+index 7cb4f0d..dd724ad 100644
+--- a/scripts/tts_demo.py
++++ b/scripts/tts_demo.py
+@@ -86,7 +86,7 @@ def main() -> int:
+     p.add_argument("--text", default="")
+     p.add_argument("--file", default="")
+     p.add_argument("--voice", default="auto",
+-                   help="auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid|en-aria|en-guy")
++                   help="auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-dilara-bright|fa-farid|fa-farid-slow|fa-farid-deep|en-aria|en-guy")
+     p.add_argument("--out", default="./demo")
+     p.add_argument("--both", action="store_true", help="ویدیو هم بساز")
+     p.add_argument("--music", action="store_true", help="موسیقی پس‌زمینه")
+diff --git a/service/app/engines/edge.py b/service/app/engines/edge.py
+index 9b2cfc1..dc3cec6 100644
+--- a/service/app/engines/edge.py
++++ b/service/app/engines/edge.py
+@@ -17,6 +17,9 @@ VOICE_MAP: dict[str, str] = {
+     "fa-dilara-slow": "fa-IR-DilaraNeural",
+     "fa-dilara-deep": "fa-IR-DilaraNeural",
+     "fa-farid": "fa-IR-FaridNeural",
++    "fa-farid-slow": "fa-IR-FaridNeural",
++    "fa-farid-deep": "fa-IR-FaridNeural",
++    "fa-dilara-bright": "fa-IR-DilaraNeural",
+     # انگلیسی
+     "en-auto": "en-US-JennyNeural",
+     "en-aria": "en-US-AriaNeural",
+@@ -51,6 +54,12 @@ VOICE_TUNE: dict[str, dict[str, str]] = {
+     "fa-dilara-slow": {"rate": "-18%"},
+     # کمی بم‌تر → صمیمی‌تر و کمتر «رباتیک»
+     "fa-dilara-deep": {"rate": "-10%", "pitch": "-6Hz"},
++    # روشن و پرانرژی → برای پست‌های تبلیغاتی/اطلاع‌رسانی
++    "fa-dilara-bright": {"rate": "-4%", "pitch": "+4Hz"},
++    # فرید شمرده → خبری و آموزشی
++    "fa-farid-slow": {"rate": "-16%"},
++    # فرید بم و آرام → گفتار رسمی‌تر و گرم‌تر
++    "fa-farid-deep": {"rate": "-8%", "pitch": "-8Hz"},
+ }
+ 
+ 
+diff --git a/service/app/media.py b/service/app/media.py
+index 0ef6000..d53c058 100644
+--- a/service/app/media.py
++++ b/service/app/media.py
+@@ -15,7 +15,7 @@ import subprocess
+ import time
+ from pathlib import Path
+ 
+-from PIL import Image, ImageDraw, ImageFont
++from PIL import Image, ImageDraw, ImageFont, features
+ from dataclasses import dataclass
+ from functools import lru_cache
+ from typing import Any
+@@ -194,6 +194,11 @@ def _is_rtl(text: str) -> bool:
+     return any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in text)
+ 
+ 
++# ⚠️ Pillow با libraqm، شکل‌دهی و جهت راست‌به‌چپ را خودش انجام می‌دهد.
++# اگر همزمان arabic-reshaper + bidi هم اعمال شود، حروف دوبار پردازش می‌شوند
++# و نتیجه «کلمه‌کلمه، پراکنده و برعکس» می‌شود (همان باگ گزارش‌شده).
++# پس: با raqm → خود Pillow؛ بدون raqm (لایوت BASIC) → arabic-reshaper + bidi.
++_HAS_RAQM = bool(features.check("raqm"))
+ _SHAPE_STATE: dict[str, object] = {"reported": False}
+ _VIDEO_LOGGED: dict[str, object] = {"done": False}
+ 
+@@ -208,7 +213,7 @@ def _shape(text: str, lang: str = "fa") -> str:
+     «پراکنده و نچسبیده» رندر می‌شدند. حالا هر خطی که حرف راست‌به‌چپ
+     داشته باشد شکل‌دهی می‌شود، هر `lang`‌ای که باشد.
+     """
+-    if not _is_rtl(text):
++    if not _is_rtl(text) or _HAS_RAQM:
+         return text
+     try:
+         import arabic_reshaper
+@@ -230,6 +235,21 @@ def _shape(text: str, lang: str = "fa") -> str:
+         return text
+ 
+ 
++def _opts(text: str) -> dict[str, str]:
++    """آرگومان‌های جهت‌دهی Pillow؛ فقط وقتی raqm فعال است معتبرند."""
++    if _HAS_RAQM and _is_rtl(text):
++        return {"direction": "rtl", "language": "fa"}
++    return {}
++
++
++def _tl(draw: ImageDraw.ImageDraw, text: str, font) -> float:
++    return draw.textlength(text, font=font, **_opts(text))
++
++
++def _dt(draw: ImageDraw.ImageDraw, xy, text: str, font, fill) -> None:
++    draw.text(xy, text, font=font, fill=fill, **_opts(text))
++
++
+ def _wrap_raw(
+     draw: ImageDraw.ImageDraw, text: str, font, max_width: int, lang: str = "fa"
+ ) -> list[str]:
+@@ -242,7 +262,7 @@ def _wrap_raw(
+     """
+ 
+     def _width(s: str) -> float:
+-        return draw.textlength(_shape(s, lang), font=font)
++        return _tl(draw, _shape(s, lang), font)
+ 
+     lines: list[str] = []
+     for raw_line in text.split("\n"):
+@@ -385,9 +405,9 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
+         # عنوان لاتین وسط‌چین، عنوان فارسی راست‌چین
+         center_title = not _is_rtl(layout.title)
+         for line in _wrap(draw, layout.title, title_font, w - 2 * layout.margin, layout.lang)[:2]:
+-            tw = draw.textlength(line, font=title_font)
++            tw = _tl(draw, line, title_font)
+             x = (w - tw) / 2 if center_title else w - layout.margin - tw
+-            draw.text((x, y), line, font=title_font, fill=(255, 214, 140))
++            _dt(draw, (x, y), line, title_font, (255, 214, 140))
+             y += 74
+         y += 6
+         draw.line((layout.margin, y, w - layout.margin, y), fill=(120, 100, 70), width=2)
+@@ -395,7 +415,7 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
+     for i, line in enumerate(layout.lines):
+         if active is not None and i > active:
+             break  # خط بعدی هنوز خوانده نشده → ظهور تدریجی
+-        lw = draw.textlength(line, font=layout.font)
++        lw = _tl(draw, line, layout.font)
+         x = w - layout.margin - lw if layout.rtl else layout.margin
+         if active is not None and i == active:
+             fill = (255, 214, 120)      # خط در حال خواندن
+@@ -407,14 +427,14 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
+             )
+         else:
+             fill = (226, 226, 236)      # خطوط خوانده‌شده
+-        draw.text((x, y), line, font=layout.font, fill=fill)
++        _dt(draw, (x, y), line, layout.font, fill)
+         y += layout.line_h
+ 
+     # برند پایین
+     brand = "🎙️ Voicify"
+     brand_font = _font(46)
+-    bw = draw.textlength(brand, font=brand_font)
+-    draw.text(((w - bw) / 2, layout.brand_y + 60), brand, font=brand_font, fill=(255, 255, 255))
++    bw = _tl(draw, brand, brand_font)
++    _dt(draw, ((w - bw) / 2, layout.brand_y + 60), brand, brand_font, (255, 255, 255))
+     return img
+ 
+ 
+@@ -493,10 +513,12 @@ def _line_timings(text: str, raw_lines: list[str], words: list[dict]) -> list[tu
+     out: list[tuple[float, float]] = []
+     pos = 0
+     for line in raw_lines:
+-        start = text.find(line, pos)
++        # خط کوتاه‌شده (با «…» آخر) در متن اصلی نیست → بدون نشانه‌ی «…» جست‌وجو می‌شود
++        needle = line[:-1].rstrip() if line.endswith(" …") else line
++        start = text.find(needle, pos)
+         if start < 0:
+             start = pos
+-        end = start + len(line)
++        end = start + len(needle)
+         out.append((time_at(start), time_at(end)))
+         pos = end
+ 
+diff --git a/service/app/settings_ui.py b/service/app/settings_ui.py
+index 093c07d..214e98e 100644
+--- a/service/app/settings_ui.py
++++ b/service/app/settings_ui.py
+@@ -18,7 +18,10 @@ VOICE_OPTIONS: list[tuple[str, str]] = [
+     ("fa-dilara", "فارسی — دیلرا (مونث)"),
+     ("fa-dilara-slow", "فارسی — دیلرا (شمرده)"),
+     ("fa-dilara-deep", "فارسی — دیلرا (صمیمی)"),
++    ("fa-dilara-bright", "فارسی — دیلرا (پرانرژی)"),
+     ("fa-farid", "فارسی — فرید (مذکر)"),
++    ("fa-farid-slow", "فارسی — فرید (شمرده)"),
++    ("fa-farid-deep", "فارسی — فرید (بم و رسمی)"),
+     ("en-aria", "English — Aria"),
+     ("en-guy", "English — Guy"),
+ ]
+@@ -122,7 +125,7 @@ _MANAGE_CMDS = [
+     ("/stats", "آمار روزانه"),
+     ("/status", "وضعیت و تنظیمات فعلی"),
+     ("/mode voice|video|both", "نوع خروجی"),
+-    ("/voice auto|fa-dilara|fa-farid", "انتخاب صدا (دیلرا، شمرده، صمیمی، فرید)"),
++    ("/voice auto|fa-dilara|fa-farid|…", "انتخاب صدا (۷ گزینه‌ی فارسی و انگلیسی)"),
+     ("/summarize on|off", "خلاصه‌سازی متن‌های بلند"),
+     ("/music on|off", "موسیقی پس‌زمینه"),
+     ("/limit 0", "سقف روزانه (0 = نامحدود)"),
+-- 
+2.43.0
+

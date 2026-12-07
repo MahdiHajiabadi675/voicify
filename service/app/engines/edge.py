@@ -17,6 +17,9 @@ VOICE_MAP: dict[str, str] = {
     "fa-dilara-slow": "fa-IR-DilaraNeural",
     "fa-dilara-deep": "fa-IR-DilaraNeural",
     "fa-farid": "fa-IR-FaridNeural",
+    "fa-farid-slow": "fa-IR-FaridNeural",
+    "fa-farid-deep": "fa-IR-FaridNeural",
+    "fa-dilara-bright": "fa-IR-DilaraNeural",
     # انگلیسی
     "en-auto": "en-US-JennyNeural",
     "en-aria": "en-US-AriaNeural",
@@ -51,6 +54,12 @@ VOICE_TUNE: dict[str, dict[str, str]] = {
     "fa-dilara-slow": {"rate": "-18%"},
     # کمی بم‌تر → صمیمی‌تر و کمتر «رباتیک»
     "fa-dilara-deep": {"rate": "-10%", "pitch": "-6Hz"},
+    # روشن و پرانرژی → برای پست‌های تبلیغاتی/اطلاع‌رسانی
+    "fa-dilara-bright": {"rate": "-4%", "pitch": "+4Hz"},
+    # فرید شمرده → خبری و آموزشی
+    "fa-farid-slow": {"rate": "-16%"},
+    # فرید بم و آرام → گفتار رسمی‌تر و گرم‌تر
+    "fa-farid-deep": {"rate": "-8%", "pitch": "-8Hz"},
 }
 
 

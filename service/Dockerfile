@@ -2,7 +2,7 @@ FROM python:3.12-slim
 
 # ffmpeg (تبدیل صدا/ویدیو) + curl/unzip (دانلود فونت) + فونت پایه
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    ffmpeg curl unzip fonts-dejavu-core \
+    ffmpeg curl unzip fonts-dejavu-core libraqm0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

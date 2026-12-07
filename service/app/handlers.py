@@ -165,6 +165,28 @@ async def _can_manage(chat: dict, payload: dict) -> bool:
 # پست کانال → صدا (ویدیو)
 # ─────────────────────────────────────────────────────────────
 
+
+_VOICE_NAMES = {
+    "fa-IR-DilaraNeural": "دیلرا",
+    "fa-IR-FaridNeural": "فرید",
+    "en-US-JennyNeural": "Jenny",
+    "en-US-AriaNeural": "Aria",
+    "en-US-GuyNeural": "Guy",
+}
+
+
+async def _voice_info(voice: str, media_path) -> str:
+    """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
+    name = _VOICE_NAMES.get(voice, voice or "")
+    secs = int(round(await media.duration(media_path)))
+    parts = []
+    if name:
+        parts.append(f"🗣️ {name}")
+    if secs:
+        parts.append(f"⏱ {secs // 60}:{secs % 60:02d}")
+    return " · ".join(parts)
+
+
 async def handle_post(payload: dict[str, Any]) -> None:
     chat = payload.get("chat") or {}
     chat_id = int(chat.get("id", 0))
@@ -293,6 +315,9 @@ async def handle_post(payload: dict[str, Any]) -> None:
                         poster, voice_path, workdir / f"video_{i}.mp4"
                     )
                 caption = chunk[:900]
+                info = await _voice_info(synth.voice, video_path)
+                if info:
+                    caption = f"{info}\n{caption}"[:1000]
                 if len(chunks) > 1:
                     caption = f"قسمت {i}/{len(chunks)}\n{caption}"
                 if link:

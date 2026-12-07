@@ -86,7 +86,7 @@ def main() -> int:
     p.add_argument("--text", default="")
     p.add_argument("--file", default="")
     p.add_argument("--voice", default="auto",
-                   help="auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid|en-aria|en-guy")
+                   help="auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-dilara-bright|fa-farid|fa-farid-slow|fa-farid-deep|en-aria|en-guy")
     p.add_argument("--out", default="./demo")
     p.add_argument("--both", action="store_true", help="ویدیو هم بساز")
     p.add_argument("--music", action="store_true", help="موسیقی پس‌زمینه")

@@ -15,7 +15,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageFont, features
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
@@ -194,6 +194,11 @@ def _is_rtl(text: str) -> bool:
     return any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in text)
 
 
+# ⚠️ Pillow با libraqm، شکل‌دهی و جهت راست‌به‌چپ را خودش انجام می‌دهد.
+# اگر همزمان arabic-reshaper + bidi هم اعمال شود، حروف دوبار پردازش می‌شوند
+# و نتیجه «کلمه‌کلمه، پراکنده و برعکس» می‌شود (همان باگ گزارش‌شده).
+# پس: با raqm → خود Pillow؛ بدون raqm (لایوت BASIC) → arabic-reshaper + bidi.
+_HAS_RAQM = bool(features.check("raqm"))
 _SHAPE_STATE: dict[str, object] = {"reported": False}
 _VIDEO_LOGGED: dict[str, object] = {"done": False}
 
@@ -208,7 +213,7 @@ def _shape(text: str, lang: str = "fa") -> str:
     «پراکنده و نچسبیده» رندر می‌شدند. حالا هر خطی که حرف راست‌به‌چپ
     داشته باشد شکل‌دهی می‌شود، هر `lang`‌ای که باشد.
     """
-    if not _is_rtl(text):
+    if not _is_rtl(text) or _HAS_RAQM:
         return text
     try:
         import arabic_reshaper
@@ -230,6 +235,21 @@ def _shape(text: str, lang: str = "fa") -> str:
         return text
 
 
+def _opts(text: str) -> dict[str, str]:
+    """آرگومان‌های جهت‌دهی Pillow؛ فقط وقتی raqm فعال است معتبرند."""
+    if _HAS_RAQM and _is_rtl(text):
+        return {"direction": "rtl", "language": "fa"}
+    return {}
+
+
+def _tl(draw: ImageDraw.ImageDraw, text: str, font) -> float:
+    return draw.textlength(text, font=font, **_opts(text))
+
+
+def _dt(draw: ImageDraw.ImageDraw, xy, text: str, font, fill) -> None:
+    draw.text(xy, text, font=font, fill=fill, **_opts(text))
+
+
 def _wrap_raw(
     draw: ImageDraw.ImageDraw, text: str, font, max_width: int, lang: str = "fa"
 ) -> list[str]:
@@ -242,7 +262,7 @@ def _wrap_raw(
     """
 
     def _width(s: str) -> float:
-        return draw.textlength(_shape(s, lang), font=font)
+        return _tl(draw, _shape(s, lang), font)
 
     lines: list[str] = []
     for raw_line in text.split("\n"):
@@ -385,9 +405,9 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
         # عنوان لاتین وسط‌چین، عنوان فارسی راست‌چین
         center_title = not _is_rtl(layout.title)
         for line in _wrap(draw, layout.title, title_font, w - 2 * layout.margin, layout.lang)[:2]:
-            tw = draw.textlength(line, font=title_font)
+            tw = _tl(draw, line, title_font)
             x = (w - tw) / 2 if center_title else w - layout.margin - tw
-            draw.text((x, y), line, font=title_font, fill=(255, 214, 140))
+            _dt(draw, (x, y), line, title_font, (255, 214, 140))
             y += 74
         y += 6
         draw.line((layout.margin, y, w - layout.margin, y), fill=(120, 100, 70), width=2)
@@ -395,7 +415,7 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
     for i, line in enumerate(layout.lines):
         if active is not None and i > active:
             break  # خط بعدی هنوز خوانده نشده → ظهور تدریجی
-        lw = draw.textlength(line, font=layout.font)
+        lw = _tl(draw, line, layout.font)
         x = w - layout.margin - lw if layout.rtl else layout.margin
         if active is not None and i == active:
             fill = (255, 214, 120)      # خط در حال خواندن
@@ -407,14 +427,14 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
             )
         else:
             fill = (226, 226, 236)      # خطوط خوانده‌شده
-        draw.text((x, y), line, font=layout.font, fill=fill)
+        _dt(draw, (x, y), line, layout.font, fill)
         y += layout.line_h
 
     # برند پایین
     brand = "🎙️ Voicify"
     brand_font = _font(46)
-    bw = draw.textlength(brand, font=brand_font)
-    draw.text(((w - bw) / 2, layout.brand_y + 60), brand, font=brand_font, fill=(255, 255, 255))
+    bw = _tl(draw, brand, brand_font)
+    _dt(draw, ((w - bw) / 2, layout.brand_y + 60), brand, brand_font, (255, 255, 255))
     return img
 
 
@@ -493,10 +513,12 @@ def _line_timings(text: str, raw_lines: list[str], words: list[dict]) -> list[tu
     out: list[tuple[float, float]] = []
     pos = 0
     for line in raw_lines:
-        start = text.find(line, pos)
+        # خط کوتاه‌شده (با «…» آخر) در متن اصلی نیست → بدون نشانه‌ی «…» جست‌وجو می‌شود
+        needle = line[:-1].rstrip() if line.endswith(" …") else line
+        start = text.find(needle, pos)
         if start < 0:
             start = pos
-        end = start + len(line)
+        end = start + len(needle)
         out.append((time_at(start), time_at(end)))
         pos = end
 
