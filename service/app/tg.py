@@ -102,6 +102,26 @@ class Telegram:
                 return await self.call("sendVoice", **payload)
             raise
 
+    async def send_document(
+        self,
+        chat_id: int,
+        path: Path,
+        caption: str | None = None,
+        reply_to: int | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {"chat_id": chat_id, "_files": {"document": path}}
+        if caption:
+            payload["caption"] = caption[:1024]
+        if reply_to:
+            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
+        try:
+            return await self.call("sendDocument", **payload)
+        except TelegramError as exc:
+            if reply_to and "reply" in str(exc).lower():
+                payload.pop("reply_parameters", None)
+                return await self.call("sendDocument", **payload)
+            raise
+
     async def send_video(
         self,
         chat_id: int,
@@ -162,6 +182,13 @@ class Telegram:
 
     async def me(self) -> dict[str, Any]:
         return await self.call("getMe")
+
+    async def member(self, chat_id: int, user_id: int) -> dict[str, Any]:
+        """وضعیت و دسترسی‌های یک کاربر در چت (مثلاً خود ربات)."""
+        try:
+            return await self.call("getChatMember", chat_id=chat_id, user_id=user_id)
+        except TelegramError:
+            return {}
 
     async def chat_admins(self, chat_id: int) -> set[int]:
         """آیدی ادمین‌های کانال/گروه (برای کنترل دسترسی دکمه‌ها)."""

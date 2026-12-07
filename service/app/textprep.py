@@ -196,3 +196,59 @@ def post_link(chat: dict, message_id: int | None) -> str | None:
     if str(chat.get("type", "")).startswith("channel") and cid:
         return f"https://t.me/c/{cid}/{message_id}"
     return None
+
+
+# ── هشتگ‌های کنترلی هر پست ───────────────────────────────────
+# مثال: «#بی‌صدا» → پست تبدیل نمی‌شود · «#ویدیو #فریدبم» → ویدیو با صدای فرید بم
+# این هشتگ‌ها قبل از خواندن از متن حذف می‌شوند تا گوینده آن‌ها را نخواند.
+_ZWNJ = "\u200c"
+_TAG_RE = re.compile(r"#[^\s#]+")
+
+_SKIP_TAGS = {"بیصدا", "nosound"}
+_EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
+_MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
+_VOICE_TAGS = {
+    "فرید": "fa-farid",
+    "فریدشمرده": "fa-farid-slow",
+    "فریدبم": "fa-farid-deep",
+    "دیلرا": "fa-dilara",
+    "دیلراشمرده": "fa-dilara-slow",
+    "دیلرابم": "fa-dilara-deep",
+    "دیلراپرانرژی": "fa-dilara-bright",
+}
+
+
+def _tag_key(tag: str) -> str:
+    return tag.lstrip("#").replace(_ZWNJ, "").replace(" ", "").lower()
+
+
+def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
+    """هشتگ‌های کنترلی را جدا می‌کند.
+
+    برمی‌گرداند: (متن بدون هشتگ‌های کنترلی، تنظیمات موقتِ این پست)
+    کلیدهای تنظیمات: skip (bool)، export (bool)، mode، voice_id (فقط اگر هشتگ آمده باشد).
+    """
+    opts: dict[str, Any] = {}
+    kept_any = False
+
+    def _repl(m: re.Match) -> str:
+        nonlocal kept_any
+        key = _tag_key(m.group(0))
+        if key in _SKIP_TAGS:
+            opts["skip"] = True
+            return ""
+        if key in _EXPORT_TAGS:
+            opts["export"] = True
+            return ""
+        if key in _MODE_TAGS:
+            opts["mode"] = _MODE_TAGS[key]
+            return ""
+        if key in _VOICE_TAGS:
+            opts["voice_id"] = _VOICE_TAGS[key]
+            return ""
+        return m.group(0)
+
+    cleaned = _TAG_RE.sub(_repl, text or "")
+    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
+    cleaned = "\n".join(line.strip() for line in cleaned.split("\n")).strip()
+    return cleaned, opts

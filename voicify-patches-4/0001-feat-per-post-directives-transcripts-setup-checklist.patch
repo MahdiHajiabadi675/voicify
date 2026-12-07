@@ -1,0 +1,559 @@
+From 70ba446aa882e6b2a69691b56630203316b920b0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 22:43:25 +0330
+Subject: [PATCH] feat: per-post directives, transcripts, setup checklist,
+ bans, retries
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Per-post hashtags (free): #بی‌صدا skips a post; #ویدیو/#صدا/#هردو set the
+  output; #فرید, #فریدبم, #دیلرا… pick a voice; #متن sends the text and an
+  SRT subtitle file. Hashtags are removed before reading.
+- Setup checklist: when the bot becomes admin, the owner gets a DM listing
+  the permissions the bot has or lacks (Worker forwards my_chat_member).
+- /privacy command explaining what is and is not stored.
+- Chat blocklist: /admin ban <id> and /admin unban <id>.
+- edge-tts calls retry up to 3 times before falling back.
+- Tests: scripts/test_features.py.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ scripts/set_webhook.py          |  1 +
+ scripts/test_features.py        | 92 +++++++++++++++++++++++++++++++++
+ service/app/engines/__init__.py | 19 ++++++-
+ service/app/handlers.py         | 83 ++++++++++++++++++++++++++++-
+ service/app/main.py             |  2 +
+ service/app/subtitles.py        | 42 +++++++++++++++
+ service/app/textprep.py         | 56 ++++++++++++++++++++
+ service/app/tg.py               | 27 ++++++++++
+ worker/src/env.ts               |  2 +-
+ worker/src/index.ts             | 19 +++++++
+ 10 files changed, 338 insertions(+), 5 deletions(-)
+ create mode 100644 scripts/test_features.py
+ create mode 100644 service/app/subtitles.py
+
+diff --git a/scripts/set_webhook.py b/scripts/set_webhook.py
+index 2596e6e..007043e 100644
+--- a/scripts/set_webhook.py
++++ b/scripts/set_webhook.py
+@@ -59,6 +59,7 @@ def main() -> int:
+                 "edited_channel_post",
+                 "message",
+                 "callback_query",
++                "my_chat_member",
+             ],
+             "drop_pending_updates": True,
+             "max_connections": 4,
+diff --git a/scripts/test_features.py b/scripts/test_features.py
+new file mode 100644
+index 0000000..d7fe64c
+--- /dev/null
++++ b/scripts/test_features.py
+@@ -0,0 +1,92 @@
++"""تست‌های مرحله‌های جدید: هشتگ‌های کنترلی، زیرنویس SRT، و مسیر بی‌صدا/لیست سیاه.
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_features.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-feat-")
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import handlers, store, subtitles, textprep  # noqa: E402
++
++FAILS: list[str] = []
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++print("هشتگ‌های کنترلی:")
++txt, o = textprep.parse_directives("سلام #ویدیو #فریدبم دنیا")
++check("متن بدون هشتگ‌ها", txt == "سلام دنیا", txt)
++check("حالت و صدا از هشتگ‌ها", o == {"mode": "video", "voice_id": "fa-farid-deep"}, o)
++txt, o = textprep.parse_directives("#بی‌صدا خبر مهم")
++check("#بی‌صدا پست را رد می‌کند", o.get("skip") is True, o)
++txt, o = textprep.parse_directives("#بی‌صدا خبر")
++check("نیم‌فاصله در هشتگ نادیده گرفته می‌شود", o.get("skip") is True, o)
++txt, o = textprep.parse_directives("متن معمولی بدون هشتگ")
++check("پست بی‌هشتگ دست‌نخورده است", txt == "متن معمولی بدون هشتگ" and o == {}, (txt, o))
++txt, o = textprep.parse_directives("خبر #متن")
++check("#متن فقط علامت صادرات می‌گذارد", o == {"export": True} and txt == "خبر", (txt, o))
++
++print("زیرنویس SRT:")
++words = [{"text": w, "start": i * 0.5, "end": i * 0.5 + 0.4} for i, w in enumerate("یک دو سه چهار پنج شش هفت هشت نه".split())]
++srt = subtitles.to_srt(words)
++check("شماره‌گذاری بلوک‌ها از ۱", srt.startswith("1\n00:00:00,000 --> "), srt[:40])
++check("هر بلوک حداکثر ۷ کلمه", all(len(c[2].split()) <= 7 for c in subtitles.cues(words)))
++check("زمان با فرمت SRT", "00:00:03,000" in srt or "00:00:03,400" in srt, srt[:120])
++
++print("بی‌صدا و لیست سیاه (مسیر پردازش):")
++sent: list[str] = []
++
++
++class FakeTG:
++    async def send_message(self, chat_id, text, **kw):
++        sent.append(text)
++        return {"message_id": 1}
++
++    async def me(self):
++        return {"id": 42}
++
++    async def member(self, chat_id, user_id):
++        return {"status": "administrator", "can_post_messages": True, "can_edit_messages": True, "can_delete_messages": False}
++
++
++handlers._tg = lambda: FakeTG()
++
++
++async def main() -> None:
++    called = []
++
++    async def no_settings(*a, **k):
++        called.append(1)
++        return {"enabled": 1, "mode": "voice", "voice_id": "auto", "daily_limit": 0}
++
++    store.get_settings = no_settings
++    await handlers.handle_post({"chat": {"id": -100, "type": "channel"}, "message_id": 7, "text": "#بی‌صدا خبر", "settings": None})
++    check("پست #بی‌صدا هیچ تبدیلی شروع نمی‌کند", not called, called)
++
++    await store.set_kv("banned", [-200])
++    await handlers.handle_post({"chat": {"id": -200, "type": "channel"}, "message_id": 8, "text": "خبر", "settings": None})
++    check("چت مسدودشده نادیده گرفته می‌شود", not called, called)
++
++    await handlers.handle_setup({"chat": {"id": -300, "type": "channel", "title": "کانال من"}, "from": {"id": 5}})
++    check("چک‌لیست راه‌اندازی به مالک فرستاده شد", any("فعال شد" in s and "⚠️" in s for s in sent), sent[-1:])
++
++
++asyncio.run(main())
++
++print()
++if FAILS:
++    print(f"❌ {len(FAILS)} تست ناموفق")
++    sys.exit(1)
++print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/service/app/engines/__init__.py b/service/app/engines/__init__.py
+index dc36fdb..24c8feb 100644
+--- a/service/app/engines/__init__.py
++++ b/service/app/engines/__init__.py
+@@ -15,6 +15,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import shutil
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -56,10 +57,24 @@ def _engines() -> list[Engine]:
+     ]
+ 
+ 
++async def _retry(factory, tries: int = 3):
++    """چند بار تلاش دوباره با فاصله‌ی افزایشی (خطاهای گذرای شبکه‌ی edge-tts)."""
++    last: Exception | None = None
++    for attempt in range(tries):
++        try:
++            return await factory()
++        except Exception as exc:  # noqa: BLE001
++            last = exc
++            if attempt + 1 < tries:
++                await asyncio.sleep(1.5 * (attempt + 1))
++    assert last is not None
++    raise last
++
++
+ async def _call(fn, name: str, text: str, voice: str, lang: str, out: Path, tune: dict):
+     """فقط موتور edge لحنِ (سرعت/زیر و بمی) مخصوصِ صدای انتخابی را می‌گیرد."""
+     if name == "edge":
+-        return await fn(text, voice, lang, out, tune=tune)
++        return await _retry(lambda: fn(text, voice, lang, out, tune=tune))
+     return await fn(text, voice, lang, out)
+ 
+ 
+@@ -107,7 +122,7 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
+ 
+     out = workdir / "tts_timed.mp3"
+     try:
+-        path, words = await synthesize_edge_timed(text, voice, lang, out, tune=tune)
++        path, words = await _retry(lambda: synthesize_edge_timed(text, voice, lang, out, tune=tune))
+         if path.exists() and path.stat().st_size >= 512:
+             return Synthesis(path=path, engine="edge", voice=voice, words=words or None)
+         out.unlink(missing_ok=True)
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index e7ed3ce..cfd4a34 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -9,7 +9,7 @@ import traceback
+ from pathlib import Path
+ from typing import Any
+ 
+-from . import engines, llm, media, monitor, store, textprep
++from . import engines, llm, media, monitor, store, subtitles, textprep
+ from .config import CFG
+ from .settings_ui import (
+     ROLE_BADGE,
+@@ -181,6 +181,17 @@ def _na(value: Any) -> str:
+     return "—" if value is None else str(value)
+ 
+ 
++async def _send_transcript(chat_id, text: str, synth, workdir: Path, i: int, reply_to) -> None:
++    """متن پست و (اگر زمان‌بندی کلمه‌ها باشد) زیرنویس SRT را به‌صورت فایل می‌فرستد."""
++    txt = workdir / f"post_{i}.txt"
++    txt.write_text(text, encoding="utf-8")
++    await _tg().send_document(chat_id, txt, caption="📝 متن پست", reply_to=reply_to)
++    if synth.words:
++        srt = workdir / f"post_{i}.srt"
++        srt.write_text(subtitles.to_srt(synth.words), encoding="utf-8")
++        await _tg().send_document(chat_id, srt, caption="🎞 زیرنویس SRT", reply_to=reply_to)
++
++
+ async def _voice_info(voice: str, media_path) -> str:
+     """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
+     name = _VOICE_NAMES.get(voice, voice or "")
+@@ -193,6 +204,39 @@ async def _voice_info(voice: str, media_path) -> str:
+     return " · ".join(parts)
+ 
+ 
++async def handle_setup(payload: dict[str, Any]) -> None:
++    """وقتی ربات به کانال اضافه یا ادمین می‌شود: چک‌لیست دسترسی‌ها را برای مالک می‌فرستد."""
++    chat = payload.get("chat") or {}
++    owner = _sender(payload)
++    chat_id = int(chat.get("id") or 0)
++    if not owner or not chat_id:
++        return
++    me = await _tg().me()
++    m = await _tg().member(chat_id, int(me.get("id") or 0))
++    title = chat.get("title") or str(chat_id)
++    lines = [f"🎙️ Voicify در «{title}» فعال شد.", ""]
++    if m.get("status") != "administrator":
++        lines.append("❌ ربات هنوز ادمین نیست. آن را ادمین کنید تا پست‌ها را بخواند.")
++    else:
++        checks = [
++            ("can_post_messages", "ارسال پست (برای خروجی صوتی/ویدیو)"),
++            ("can_edit_messages", "ویرایش پست (وقتی پست ویرایش می‌شود)"),
++            ("can_delete_messages", "حذف پیام‌های قبلی ربات (پاک‌سازی)"),
++        ]
++        for key, label in checks:
++            lines.append(("✅ " if m.get(key) else "⚠️ ") + label)
++    lines += [
++        "",
++        "تنظیمات: /settings (در همین گفتگو یا در خود کانال)",
++        "هشتگ‌های کنترلی هر پست: #بی‌صدا · #ویدیو · #فریدبم · #متن",
++        "حریم خصوصی: /privacy",
++    ]
++    try:
++        await _tg().send_message(owner, "\n".join(lines))
++    except Exception as exc:  # noqa: BLE001 — اگر مالک هنوز ربات را در خصوصی استارت نکرده باشد
++        print(f"[setup] پیام راه‌اندازی به {owner} نرسید: {exc}")
++
++
+ async def handle_post(payload: dict[str, Any]) -> None:
+     chat = payload.get("chat") or {}
+     chat_id = int(chat.get("id", 0))
+@@ -203,6 +247,16 @@ async def handle_post(payload: dict[str, Any]) -> None:
+     if textprep.looks_like_command(text):
+         return await handle_command(payload)
+ 
++    # هشتگ‌های کنترلی (#بی‌صدا، #ویدیو، #فریدبم، #متن …) و لیست سیاه
++    text, directives = textprep.parse_directives(text)
++    if directives.get("skip"):
++        print(f"[directive] پست {message_id} با #بی‌صدا رد شد")
++        return
++    banned = set(await store.get_kv("banned", []) or [])
++    if chat_id in banned:
++        print(f"[ban] چت مسدود {chat_id} نادیده گرفته شد")
++        return
++
+     settings = payload.get("settings") or await store.get_settings(
+         _settings_target(chat), chat
+     )
+@@ -210,6 +264,8 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         return
+     if payload.get("edit") and not settings.get("edit_updates", 1):
+         return
++    # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
++    settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
+ 
+     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
+     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
+@@ -360,6 +416,9 @@ async def handle_post(payload: dict[str, Any]) -> None:
+                 sent_ids.append(res["message_id"])
+                 video_file_id = res.get("video", {}).get("file_id")
+ 
++            if directives.get("export"):
++                await _send_transcript(chat_id, chunk, synth, workdir, i, message_id)
++
+         if sent_ids:
+             store.save_render(chat_id, int(message_id or 0), sent_ids)
+ 
+@@ -470,6 +529,17 @@ async def handle_command(payload: dict[str, Any]) -> None:
+         return
+ 
+     # ── مانیتورینگ ──
++    if command == "privacy":
++        await _tg().send_message(
++            chat_id,
++            "🔐 حریم خصوصی Voicify\n\n"
++            "• متن پست‌ها ذخیره نمی‌شود؛ فقط زمان پردازش، تعداد نویسه و شناسه‌ی فایل ارسالی در آمار ثبت می‌شود.\n"
++            "• فایل‌های صوتی و ویدیویی فقط برای ارسال ساخته می‌شوند و بعد از پردازش پاک می‌شوند.\n"
++            "• برای کنترل هر پست از هشتگ‌ها استفاده کنید: #بی‌صدا · #ویدیو · #متن",
++            reply_to=reply_to,
++        )
++        return
++
+     if command == "mystats":
+         s = await store.fetch_stats(chat_id)
+         used_today = await store.used_today(chat_id)
+@@ -505,6 +575,14 @@ async def handle_command(payload: dict[str, Any]) -> None:
+         elif sub == "userlimit" and val.isdigit():
+             await store.set_kv("user_daily_limit", int(val))
+             note = f"✅ سقف روزانه‌ی هر کاربر: {val} (۰ = نامحدود)\n\n"
++        elif sub in {"ban", "unban"} and val.lstrip("-").isdigit():
++            banned = set(await store.get_kv("banned", []) or [])
++            if sub == "ban":
++                banned.add(int(val))
++            else:
++                banned.discard(int(val))
++            await store.set_kv("banned", sorted(banned))
++            note = f"✅ {'مسدود' if sub == 'ban' else 'آزاد'} شد: {val}\n\n"
+         elif sub:
+             note = "دستور نامعتبر. نمونه: /admin guest off · /admin cap 500 · /admin userlimit 20\n\n"
+ 
+@@ -523,7 +601,8 @@ async def handle_command(payload: dict[str, Any]) -> None:
+             + "فرمان‌ها:\n"
+             + "`/admin guest on|off`\n"
+             + "`/admin cap 500` (۰ = بی‌سقف)\n"
+-            + "`/admin userlimit 20` (۰ = بی‌سقف)"
++            + "`/admin userlimit 20` (۰ = بی‌سقف)\n"
++            + "`/admin ban <id>` · `/admin unban <id>`"
+         )
+         await _tg().send_message(chat_id, text_out, parse_mode="Markdown", reply_to=reply_to)
+         return
+diff --git a/service/app/main.py b/service/app/main.py
+index fdcca47..3826a47 100644
+--- a/service/app/main.py
++++ b/service/app/main.py
+@@ -39,6 +39,8 @@ async def _consumer() -> None:
+             kind = payload.get("kind", "post")
+             if kind == "callback":
+                 await handlers.handle_callback(payload)
++            elif kind == "setup":
++                await handlers.handle_setup(payload)
+             elif (payload.get("text") or "").lstrip().startswith("/"):
+                 await handlers.handle_command(payload)
+             else:
+diff --git a/service/app/subtitles.py b/service/app/subtitles.py
+new file mode 100644
+index 0000000..f0b093b
+--- /dev/null
++++ b/service/app/subtitles.py
+@@ -0,0 +1,42 @@
++"""ساخت زیرنویس SRT از زمان‌بندی کلمه‌ها (رایگان — فقط محاسبه)."""
++
++from __future__ import annotations
++
++
++def _ts(seconds: float) -> str:
++    ms = int(round(max(seconds, 0.0) * 1000))
++    h, ms = divmod(ms, 3_600_000)
++    m, ms = divmod(ms, 60_000)
++    s, ms = divmod(ms, 1000)
++    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
++
++
++def cues(words: list[dict], max_words: int = 7, max_secs: float = 4.0) -> list[tuple[float, float, str]]:
++    """کلمه‌ها را به بلوک‌های کوتاه زیرنویس تبدیل می‌کند."""
++    out: list[tuple[float, float, str]] = []
++    bucket: list[dict] = []
++    for w in words:
++        token = str(w.get("text", "")).strip()
++        if not token:
++            continue
++        bucket.append({**w, "text": token})
++        span = float(bucket[-1].get("end", 0.0)) - float(bucket[0].get("start", 0.0))
++        if len(bucket) >= max_words or span >= max_secs:
++            out.append(_flush(bucket))
++            bucket = []
++    if bucket:
++        out.append(_flush(bucket))
++    return out
++
++
++def _flush(bucket: list[dict]) -> tuple[float, float, str]:
++    start = float(bucket[0].get("start", 0.0))
++    end = float(bucket[-1].get("end", start + 0.5))
++    return start, max(end, start + 0.3), " ".join(str(b["text"]) for b in bucket)
++
++
++def to_srt(words: list[dict]) -> str:
++    parts = []
++    for i, (start, end, text) in enumerate(cues(words), start=1):
++        parts.append(f"{i}\n{_ts(start)} --> {_ts(end)}\n{text}\n")
++    return "\n".join(parts)
+diff --git a/service/app/textprep.py b/service/app/textprep.py
+index 07c877a..ec4bc20 100644
+--- a/service/app/textprep.py
++++ b/service/app/textprep.py
+@@ -196,3 +196,59 @@ def post_link(chat: dict, message_id: int | None) -> str | None:
+     if str(chat.get("type", "")).startswith("channel") and cid:
+         return f"https://t.me/c/{cid}/{message_id}"
+     return None
++
++
++# ── هشتگ‌های کنترلی هر پست ───────────────────────────────────
++# مثال: «#بی‌صدا» → پست تبدیل نمی‌شود · «#ویدیو #فریدبم» → ویدیو با صدای فرید بم
++# این هشتگ‌ها قبل از خواندن از متن حذف می‌شوند تا گوینده آن‌ها را نخواند.
++_ZWNJ = "\u200c"
++_TAG_RE = re.compile(r"#[^\s#]+")
++
++_SKIP_TAGS = {"بیصدا", "nosound"}
++_EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
++_MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
++_VOICE_TAGS = {
++    "فرید": "fa-farid",
++    "فریدشمرده": "fa-farid-slow",
++    "فریدبم": "fa-farid-deep",
++    "دیلرا": "fa-dilara",
++    "دیلراشمرده": "fa-dilara-slow",
++    "دیلرابم": "fa-dilara-deep",
++    "دیلراپرانرژی": "fa-dilara-bright",
++}
++
++
++def _tag_key(tag: str) -> str:
++    return tag.lstrip("#").replace(_ZWNJ, "").replace(" ", "").lower()
++
++
++def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
++    """هشتگ‌های کنترلی را جدا می‌کند.
++
++    برمی‌گرداند: (متن بدون هشتگ‌های کنترلی، تنظیمات موقتِ این پست)
++    کلیدهای تنظیمات: skip (bool)، export (bool)، mode، voice_id (فقط اگر هشتگ آمده باشد).
++    """
++    opts: dict[str, Any] = {}
++    kept_any = False
++
++    def _repl(m: re.Match) -> str:
++        nonlocal kept_any
++        key = _tag_key(m.group(0))
++        if key in _SKIP_TAGS:
++            opts["skip"] = True
++            return ""
++        if key in _EXPORT_TAGS:
++            opts["export"] = True
++            return ""
++        if key in _MODE_TAGS:
++            opts["mode"] = _MODE_TAGS[key]
++            return ""
++        if key in _VOICE_TAGS:
++            opts["voice_id"] = _VOICE_TAGS[key]
++            return ""
++        return m.group(0)
++
++    cleaned = _TAG_RE.sub(_repl, text or "")
++    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
++    cleaned = "\n".join(line.strip() for line in cleaned.split("\n")).strip()
++    return cleaned, opts
+diff --git a/service/app/tg.py b/service/app/tg.py
+index c68214d..7db3268 100644
+--- a/service/app/tg.py
++++ b/service/app/tg.py
+@@ -102,6 +102,26 @@ class Telegram:
+                 return await self.call("sendVoice", **payload)
+             raise
+ 
++    async def send_document(
++        self,
++        chat_id: int,
++        path: Path,
++        caption: str | None = None,
++        reply_to: int | None = None,
++    ) -> dict[str, Any]:
++        payload: dict[str, Any] = {"chat_id": chat_id, "_files": {"document": path}}
++        if caption:
++            payload["caption"] = caption[:1024]
++        if reply_to:
++            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
++        try:
++            return await self.call("sendDocument", **payload)
++        except TelegramError as exc:
++            if reply_to and "reply" in str(exc).lower():
++                payload.pop("reply_parameters", None)
++                return await self.call("sendDocument", **payload)
++            raise
++
+     async def send_video(
+         self,
+         chat_id: int,
+@@ -163,6 +183,13 @@ class Telegram:
+     async def me(self) -> dict[str, Any]:
+         return await self.call("getMe")
+ 
++    async def member(self, chat_id: int, user_id: int) -> dict[str, Any]:
++        """وضعیت و دسترسی‌های یک کاربر در چت (مثلاً خود ربات)."""
++        try:
++            return await self.call("getChatMember", chat_id=chat_id, user_id=user_id)
++        except TelegramError:
++            return {}
++
+     async def chat_admins(self, chat_id: int) -> set[int]:
+         """آیدی ادمین‌های کانال/گروه (برای کنترل دسترسی دکمه‌ها)."""
+         try:
+diff --git a/worker/src/env.ts b/worker/src/env.ts
+index 3f12b79..98e93ee 100644
+--- a/worker/src/env.ts
++++ b/worker/src/env.ts
+@@ -21,7 +21,7 @@ export interface Env {
+ 
+ /** پیامی که Worker برای سرویس پایتون می‌فرستد */
+ export interface JobPayload {
+-  kind: "post" | "callback";
++  kind: "post" | "callback" | "setup";
+   /** برای callback: شناسه‌ی پاسخ به تلگرام */
+   callback_id?: string;
+   /** فرستنده/کلیک‌کننده */
+diff --git a/worker/src/index.ts b/worker/src/index.ts
+index b2350a5..bf39199 100644
+--- a/worker/src/index.ts
++++ b/worker/src/index.ts
+@@ -104,6 +104,25 @@ async function onWebhook(request: Request, env: Env): Promise<Response> {
+     return json({ ok: true, queued: "post" });
+   }
+ 
++  // ── بات به کانال/گروه اضافه یا ادمین شد → چک‌لیست راه‌اندازی برای مالک ──
++  const mcm = (update as { my_chat_member?: { chat: { id: number; type: string; title?: string }; from: { id: number }; new_chat_member: { status: string } } }).my_chat_member;
++  if (mcm) {
++    if (["administrator", "member"].includes(mcm.new_chat_member.status)) {
++      const payload: JobPayload = {
++        kind: "setup",
++        chat: mcm.chat,
++        from: mcm.from,
++        message_id: undefined,
++        text: "",
++        entities: [],
++        settings: {},
++      };
++      await env.JOBS.send(payload);
++      return json({ ok: true, queued: "setup" });
++    }
++    return json({ ok: true, skipped: "membership_left" });
++  }
++
+   // ── پیام خصوصی به ربات (راهنما و پشتیبانی) ──
+   const msg = update.message;
+   if (msg && msg.chat.type === "private") {
+-- 
+2.43.0
+

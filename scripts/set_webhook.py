@@ -59,6 +59,7 @@ def main() -> int:
                 "edited_channel_post",
                 "message",
                 "callback_query",
+                "my_chat_member",
             ],
             "drop_pending_updates": True,
             "max_connections": 4,

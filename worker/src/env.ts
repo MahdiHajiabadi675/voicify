@@ -21,7 +21,7 @@ export interface Env {
 
 /** پیامی که Worker برای سرویس پایتون می‌فرستد */
 export interface JobPayload {
-  kind: "post" | "callback";
+  kind: "post" | "callback" | "setup";
   /** برای callback: شناسه‌ی پاسخ به تلگرام */
   callback_id?: string;
   /** فرستنده/کلیک‌کننده */

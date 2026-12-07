@@ -104,6 +104,25 @@ async function onWebhook(request: Request, env: Env): Promise<Response> {
     return json({ ok: true, queued: "post" });
   }
 
+  // ── بات به کانال/گروه اضافه یا ادمین شد → چک‌لیست راه‌اندازی برای مالک ──
+  const mcm = (update as { my_chat_member?: { chat: { id: number; type: string; title?: string }; from: { id: number }; new_chat_member: { status: string } } }).my_chat_member;
+  if (mcm) {
+    if (["administrator", "member"].includes(mcm.new_chat_member.status)) {
+      const payload: JobPayload = {
+        kind: "setup",
+        chat: mcm.chat,
+        from: mcm.from,
+        message_id: undefined,
+        text: "",
+        entities: [],
+        settings: {},
+      };
+      await env.JOBS.send(payload);
+      return json({ ok: true, queued: "setup" });
+    }
+    return json({ ok: true, skipped: "membership_left" });
+  }
+
   // ── پیام خصوصی به ربات (راهنما و پشتیبانی) ──
   const msg = update.message;
   if (msg && msg.chat.type === "private") {

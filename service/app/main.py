@@ -39,6 +39,8 @@ async def _consumer() -> None:
             kind = payload.get("kind", "post")
             if kind == "callback":
                 await handlers.handle_callback(payload)
+            elif kind == "setup":
+                await handlers.handle_setup(payload)
             elif (payload.get("text") or "").lstrip().startswith("/"):
                 await handlers.handle_command(payload)
             else:

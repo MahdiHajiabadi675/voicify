@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 from dataclasses import dataclass
 from pathlib import Path
@@ -56,10 +57,24 @@ def _engines() -> list[Engine]:
     ]
 
 
+async def _retry(factory, tries: int = 3):
+    """چند بار تلاش دوباره با فاصله‌ی افزایشی (خطاهای گذرای شبکه‌ی edge-tts)."""
+    last: Exception | None = None
+    for attempt in range(tries):
+        try:
+            return await factory()
+        except Exception as exc:  # noqa: BLE001
+            last = exc
+            if attempt + 1 < tries:
+                await asyncio.sleep(1.5 * (attempt + 1))
+    assert last is not None
+    raise last
+
+
 async def _call(fn, name: str, text: str, voice: str, lang: str, out: Path, tune: dict):
     """فقط موتور edge لحنِ (سرعت/زیر و بمی) مخصوصِ صدای انتخابی را می‌گیرد."""
     if name == "edge":
-        return await fn(text, voice, lang, out, tune=tune)
+        return await _retry(lambda: fn(text, voice, lang, out, tune=tune))
     return await fn(text, voice, lang, out)
 
 
@@ -107,7 +122,7 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
 
     out = workdir / "tts_timed.mp3"
     try:
-        path, words = await synthesize_edge_timed(text, voice, lang, out, tune=tune)
+        path, words = await _retry(lambda: synthesize_edge_timed(text, voice, lang, out, tune=tune))
         if path.exists() and path.stat().st_size >= 512:
             return Synthesis(path=path, engine="edge", voice=voice, words=words or None)
         out.unlink(missing_ok=True)

@@ -9,7 +9,7 @@ import traceback
 from pathlib import Path
 from typing import Any
 
-from . import engines, llm, media, monitor, store, textprep
+from . import engines, llm, media, monitor, store, subtitles, textprep
 from .config import CFG
 from .settings_ui import (
     ROLE_BADGE,
@@ -181,6 +181,17 @@ def _na(value: Any) -> str:
     return "—" if value is None else str(value)
 
 
+async def _send_transcript(chat_id, text: str, synth, workdir: Path, i: int, reply_to) -> None:
+    """متن پست و (اگر زمان‌بندی کلمه‌ها باشد) زیرنویس SRT را به‌صورت فایل می‌فرستد."""
+    txt = workdir / f"post_{i}.txt"
+    txt.write_text(text, encoding="utf-8")
+    await _tg().send_document(chat_id, txt, caption="📝 متن پست", reply_to=reply_to)
+    if synth.words:
+        srt = workdir / f"post_{i}.srt"
+        srt.write_text(subtitles.to_srt(synth.words), encoding="utf-8")
+        await _tg().send_document(chat_id, srt, caption="🎞 زیرنویس SRT", reply_to=reply_to)
+
+
 async def _voice_info(voice: str, media_path) -> str:
     """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
     name = _VOICE_NAMES.get(voice, voice or "")
@@ -193,6 +204,39 @@ async def _voice_info(voice: str, media_path) -> str:
     return " · ".join(parts)
 
 
+async def handle_setup(payload: dict[str, Any]) -> None:
+    """وقتی ربات به کانال اضافه یا ادمین می‌شود: چک‌لیست دسترسی‌ها را برای مالک می‌فرستد."""
+    chat = payload.get("chat") or {}
+    owner = _sender(payload)
+    chat_id = int(chat.get("id") or 0)
+    if not owner or not chat_id:
+        return
+    me = await _tg().me()
+    m = await _tg().member(chat_id, int(me.get("id") or 0))
+    title = chat.get("title") or str(chat_id)
+    lines = [f"🎙️ Voicify در «{title}» فعال شد.", ""]
+    if m.get("status") != "administrator":
+        lines.append("❌ ربات هنوز ادمین نیست. آن را ادمین کنید تا پست‌ها را بخواند.")
+    else:
+        checks = [
+            ("can_post_messages", "ارسال پست (برای خروجی صوتی/ویدیو)"),
+            ("can_edit_messages", "ویرایش پست (وقتی پست ویرایش می‌شود)"),
+            ("can_delete_messages", "حذف پیام‌های قبلی ربات (پاک‌سازی)"),
+        ]
+        for key, label in checks:
+            lines.append(("✅ " if m.get(key) else "⚠️ ") + label)
+    lines += [
+        "",
+        "تنظیمات: /settings (در همین گفتگو یا در خود کانال)",
+        "هشتگ‌های کنترلی هر پست: #بی‌صدا · #ویدیو · #فریدبم · #متن",
+        "حریم خصوصی: /privacy",
+    ]
+    try:
+        await _tg().send_message(owner, "\n".join(lines))
+    except Exception as exc:  # noqa: BLE001 — اگر مالک هنوز ربات را در خصوصی استارت نکرده باشد
+        print(f"[setup] پیام راه‌اندازی به {owner} نرسید: {exc}")
+
+
 async def handle_post(payload: dict[str, Any]) -> None:
     chat = payload.get("chat") or {}
     chat_id = int(chat.get("id", 0))
@@ -203,6 +247,16 @@ async def handle_post(payload: dict[str, Any]) -> None:
     if textprep.looks_like_command(text):
         return await handle_command(payload)
 
+    # هشتگ‌های کنترلی (#بی‌صدا، #ویدیو، #فریدبم، #متن …) و لیست سیاه
+    text, directives = textprep.parse_directives(text)
+    if directives.get("skip"):
+        print(f"[directive] پست {message_id} با #بی‌صدا رد شد")
+        return
+    banned = set(await store.get_kv("banned", []) or [])
+    if chat_id in banned:
+        print(f"[ban] چت مسدود {chat_id} نادیده گرفته شد")
+        return
+
     settings = payload.get("settings") or await store.get_settings(
         _settings_target(chat), chat
     )
@@ -210,6 +264,8 @@ async def handle_post(payload: dict[str, Any]) -> None:
         return
     if payload.get("edit") and not settings.get("edit_updates", 1):
         return
+    # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
+    settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
 
     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
@@ -360,6 +416,9 @@ async def handle_post(payload: dict[str, Any]) -> None:
                 sent_ids.append(res["message_id"])
                 video_file_id = res.get("video", {}).get("file_id")
 
+            if directives.get("export"):
+                await _send_transcript(chat_id, chunk, synth, workdir, i, message_id)
+
         if sent_ids:
             store.save_render(chat_id, int(message_id or 0), sent_ids)
 
@@ -470,6 +529,17 @@ async def handle_command(payload: dict[str, Any]) -> None:
         return
 
     # ── مانیتورینگ ──
+    if command == "privacy":
+        await _tg().send_message(
+            chat_id,
+            "🔐 حریم خصوصی Voicify\n\n"
+            "• متن پست‌ها ذخیره نمی‌شود؛ فقط زمان پردازش، تعداد نویسه و شناسه‌ی فایل ارسالی در آمار ثبت می‌شود.\n"
+            "• فایل‌های صوتی و ویدیویی فقط برای ارسال ساخته می‌شوند و بعد از پردازش پاک می‌شوند.\n"
+            "• برای کنترل هر پست از هشتگ‌ها استفاده کنید: #بی‌صدا · #ویدیو · #متن",
+            reply_to=reply_to,
+        )
+        return
+
     if command == "mystats":
         s = await store.fetch_stats(chat_id)
         used_today = await store.used_today(chat_id)
@@ -505,6 +575,14 @@ async def handle_command(payload: dict[str, Any]) -> None:
         elif sub == "userlimit" and val.isdigit():
             await store.set_kv("user_daily_limit", int(val))
             note = f"✅ سقف روزانه‌ی هر کاربر: {val} (۰ = نامحدود)\n\n"
+        elif sub in {"ban", "unban"} and val.lstrip("-").isdigit():
+            banned = set(await store.get_kv("banned", []) or [])
+            if sub == "ban":
+                banned.add(int(val))
+            else:
+                banned.discard(int(val))
+            await store.set_kv("banned", sorted(banned))
+            note = f"✅ {'مسدود' if sub == 'ban' else 'آزاد'} شد: {val}\n\n"
         elif sub:
             note = "دستور نامعتبر. نمونه: /admin guest off · /admin cap 500 · /admin userlimit 20\n\n"
 
@@ -523,7 +601,8 @@ async def handle_command(payload: dict[str, Any]) -> None:
             + "فرمان‌ها:\n"
             + "`/admin guest on|off`\n"
             + "`/admin cap 500` (۰ = بی‌سقف)\n"
-            + "`/admin userlimit 20` (۰ = بی‌سقف)"
+            + "`/admin userlimit 20` (۰ = بی‌سقف)\n"
+            + "`/admin ban <id>` · `/admin unban <id>`"
         )
         await _tg().send_message(chat_id, text_out, parse_mode="Markdown", reply_to=reply_to)
         return
