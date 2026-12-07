@@ -1,0 +1,424 @@
+From 9ba4c64d8fe058f8c521cc86d407ed43d8959a7a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 23:09:00 +0330
+Subject: [PATCH] feat: alt-text, channel avatar branding, noalt directive,
+ public audio proxy, RSS feed and player
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+- Worker forwards photo file_id; Python describes images via Gemini (alt-text prefix)
+- Channel avatar overlaid on video branding
+- #بدون‌توضیح / noalt directive to skip alt-text
+- Worker public routes: /audio/<file_id> (only known voice file ids), /rss/<chat>.xml and /player/<chat> signed with RSS_SECRET (HMAC-SHA256)
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ scripts/test_features.py |  18 ++++++-
+ service/app/handlers.py  |  17 +++++++
+ service/app/llm.py       |  33 ++++++++++++
+ service/app/media.py     |  27 ++++++++++
+ service/app/textprep.py  |   4 ++
+ service/app/tg.py        |  25 ++++++++++
+ worker/src/env.ts        |   6 ++-
+ worker/src/index.ts      |   6 +++
+ worker/src/public.ts     | 105 +++++++++++++++++++++++++++++++++++++++
+ 9 files changed, 239 insertions(+), 2 deletions(-)
+ create mode 100644 worker/src/public.ts
+
+diff --git a/scripts/test_features.py b/scripts/test_features.py
+index b01eece..ccedb4c 100644
+--- a/scripts/test_features.py
++++ b/scripts/test_features.py
+@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
+ os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-feat-")
+ sys.path.insert(0, str(ROOT / "service"))
+ 
+-from app import handlers, store, subtitles, textprep  # noqa: E402
++from app import handlers, media, store, subtitles, textprep  # noqa: E402
+ 
+ FAILS: list[str] = []
+ 
+@@ -54,6 +54,22 @@ _, o = textprep.parse_directives("متن #گفتگو #بشنو #انگلیسی")
+ check("هشتگ‌های گفتگو/بشنو/انگلیسی شناسایی می‌شوند",
+       o == {"dialog": True, "listen": True, "translate": True}, o)
+ 
++print("توضیح تصویر و آواتار:")
++_, o = textprep.parse_directives("عکس #بدون‌توضیح")
++check("#بدون‌توضیح توضیح تصویر را خاموش می‌کند", o == {"no_alt": True}, o)
++import io as _io
++from PIL import Image as _Image
++_buf = _io.BytesIO(); _Image.new("RGB", (300, 300), (230, 80, 60)).save(_buf, "PNG")
++media.set_brand_avatar(_buf.getvalue())
++check("آواتار کانال ثبت شد", media._BRAND.get("avatar") is not None)
++media.set_brand_avatar(b"not-an-image")
++check("آواتار خراب، ویدیو را نمی‌شکند", media._BRAND.get("avatar") is None)
++media.set_brand_avatar(_buf.getvalue())
++_lay = media.prepare_layout("سلام دنیا", "fa", "کانال تست")
++media.render_frame(_lay, Path(tempfile.gettempdir()) / "voicify_brand_test.png", active=None)
++check("فریم برندشده ساخته شد", (Path(tempfile.gettempdir()) / "voicify_brand_test.png").exists())
++media.set_brand_avatar(None)
++
+ print("بی‌صدا و لیست سیاه (مسیر پردازش):")
+ sent: list[str] = []
+ 
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index 3f29075..7be5433 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -225,6 +225,8 @@ async def send_post_audio(chat_id, reply_to, text: str, settings: dict, opts: di
+     if not prepared.text.strip():
+         return
+     link = textprep.post_link({"username": settings.get("username")}, reply_to)
++    if mode in ("video", "both"):
++        media.set_brand_avatar(await _tg().channel_avatar(chat_id))
+     workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
+     try:
+         for i, chunk in enumerate(textprep.split_long(prepared.text, CFG.voice_max_chars), start=1):
+@@ -367,6 +369,17 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         )
+         return
+ 
++    # توضیح تصویر برای نابینایان: اگر پست عکس دارد، در ابتدای متن توصیف می‌شود (#بدون‌توضیح برای خاموش‌کردن)
++    photo_id = payload.get("photo_file_id")
++    if photo_id and text.strip() and not directives.get("no_alt") and CFG.gemini_api_key:
++        raw = await _tg().download(str(photo_id))
++        if raw:
++            lang_hint = "fa" if textprep.detect_lang(text) == "fa" else "en"
++            desc = await llm.describe_image(raw, lang_hint)
++            if desc:
++                label = "توضیح تصویر: " if lang_hint == "fa" else "Image: "
++                text = f"{label}{desc}\n{text}"
++
+     # #انگلیسی / #ترجمه: ترجمه با Gemini (رایگان)؛ اگر نشد، متن اصلی خوانده می‌شود
+     if directives.get("translate"):
+         translated = await llm.translate(text, "English")
+@@ -474,6 +487,10 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         style = str(settings.get("video_style") or CFG.video_style or "karaoke").lower()
+         karaoke = want_video and style == "karaoke"
+ 
++        if want_video:
++            # آواتار کانال یک‌بار برای کل این پست گرفته می‌شود (برندسازی ویدیو)
++            media.set_brand_avatar(await _tg().channel_avatar(chat_id))
++
+         for i, chunk in enumerate(chunks, start=1):
+             # برای ویدیوی متحرک، زمان شروع هر کلمه را هم می‌گیریم
+             synth = (
+diff --git a/service/app/llm.py b/service/app/llm.py
+index 877cc48..3b81343 100644
+--- a/service/app/llm.py
++++ b/service/app/llm.py
+@@ -94,3 +94,36 @@ async def translate(text: str, target: str = "English") -> str | None:
+     except Exception as exc:  # noqa: BLE001
+         print(f"[llm] ترجمه انجام نشد: {exc}")
+         return None
++
++
++async def describe_image(data: bytes, lang: str = "fa") -> str | None:
++    """توضیح کوتاه یک عکس برای نابینایان (Gemini، سهمیه‌ی رایگان)."""
++    if not CFG.gemini_api_key or not data:
++        return None
++    import base64
++
++    instruction = (
++        "این عکس را برای شخص نابینا در حداکثر دو جمله‌ی کوتاه توصیف کن. "
++        "فقط توصیف را بنویس، بدون عنوان. به فارسی." if lang == "fa"
++        else "Describe this image for a blind listener in at most two short sentences. Only the description."
++    )
++    payload = {
++        "contents": [{"parts": [
++            {"text": instruction},
++            {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}},
++        ]}],
++        "generationConfig": {"maxOutputTokens": 200, "temperature": 0.2},
++    }
++    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
++    try:
++        async with httpx.AsyncClient(timeout=45) as client:
++            r = await client.post(url, params={"key": CFG.gemini_api_key}, json=payload)
++            if r.status_code != 200:
++                print(f"[llm] توضیح تصویر: Gemini {r.status_code}")
++                return None
++            parts = r.json()["candidates"][0]["content"]["parts"]
++            out = "".join(p.get("text", "") for p in parts).strip()
++            return out[:400] or None
++    except Exception as exc:  # noqa: BLE001
++        print(f"[llm] توضیح تصویر انجام نشد: {exc}")
++        return None
+diff --git a/service/app/media.py b/service/app/media.py
+index 14c1ebb..5d9fcc6 100644
+--- a/service/app/media.py
++++ b/service/app/media.py
+@@ -390,6 +390,29 @@ def _background(w: int, h: int) -> Image.Image:
+     return img
+ 
+ 
++# آواتار کانال برای برندسازی ویدیو (کش‌شده برای همه‌ی فریم‌ها)
++_BRAND: dict[str, Any] = {"avatar": None}
++
++
++def set_brand_avatar(data: bytes | None) -> None:
++    """آواتار گرد کانال را برای ویدیوهای بعدی ثبت می‌کند (None = بدون آواتار)."""
++    import io
++
++    if not data:
++        _BRAND["avatar"] = None
++        return
++    try:
++        src = Image.open(io.BytesIO(data)).convert("RGBA").resize((120, 120))
++    except Exception as exc:  # noqa: BLE001 — آواتار خراب نباید ویدیو را بشکند
++        print(f"[media] آواتار خوانده نشد: {exc}")
++        _BRAND["avatar"] = None
++        return
++    mask = Image.new("L", (120, 120), 0)
++    ImageDraw.Draw(mask).ellipse((0, 0, 119, 119), fill=255)
++    src.putalpha(mask)
++    _BRAND["avatar"] = src
++
++
+ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -> Image.Image:
+     """محتوای یک قاب را روی تصویر پس‌زمینه می‌کشد.
+ 
+@@ -435,6 +458,10 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
+     brand_font = _font(46)
+     bw = _tl(draw, brand, brand_font)
+     _dt(draw, ((w - bw) / 2, layout.brand_y + 60), brand, brand_font, (255, 255, 255))
++    avatar = _BRAND.get("avatar")
++    if avatar is not None:
++        # آواتار کانال کنار نام برند، در پایین قاب
++        img.paste(avatar, (int((w - bw) / 2 - 150), layout.brand_y + 40), avatar)
+     return img
+ 
+ 
+diff --git a/service/app/textprep.py b/service/app/textprep.py
+index da00ffa..d36c4e1 100644
+--- a/service/app/textprep.py
++++ b/service/app/textprep.py
+@@ -208,6 +208,7 @@ _SKIP_TAGS = {"بیصدا", "nosound"}
+ _TRANSLATE_TAGS = {"انگلیسی", "english", "ترجمه"}
+ _LISTEN_TAGS = {"بشنو", "listen"}
+ _DIALOG_TAGS = {"گفتگو", "دیالوگ", "dialog"}
++_NOALT_TAGS = {"بدونتوضیح", "noalt"}
+ _EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
+ _MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
+ _VOICE_TAGS = {
+@@ -252,6 +253,9 @@ def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
+         if key in _DIALOG_TAGS:
+             opts["dialog"] = True
+             return ""
++        if key in _NOALT_TAGS:
++            opts["no_alt"] = True
++            return ""
+         if key in _MODE_TAGS:
+             opts["mode"] = _MODE_TAGS[key]
+             return ""
+diff --git a/service/app/tg.py b/service/app/tg.py
+index 7db3268..a0f3288 100644
+--- a/service/app/tg.py
++++ b/service/app/tg.py
+@@ -183,6 +183,31 @@ class Telegram:
+     async def me(self) -> dict[str, Any]:
+         return await self.call("getMe")
+ 
++    async def download(self, file_id: str) -> bytes | None:
++        """دانلود یک فایل تلگرام (عکس پست، آواتار کانال) با Bot API رایگان."""
++        try:
++            info = await self.call("getFile", file_id=file_id)
++            path = info.get("file_path")
++            if not path:
++                return None
++            r = await self._client.get(f"https://api.telegram.org/file/bot{self.token}/{path}")
++            r.raise_for_status()
++            return r.content
++        except Exception as exc:  # noqa: BLE001
++            print(f"[tg] دانلود فایل شکست خورد: {exc}")
++            return None
++
++    async def channel_avatar(self, chat_id: int) -> bytes | None:
++        """آواتار کوچک کانال/گروه (اگر ربات دسترسی دیدن آن را داشته باشد)."""
++        try:
++            chat = await self.call("getChat", chat_id=chat_id)
++            photo = chat.get("photo") or {}
++            file_id = photo.get("small_file_id") or photo.get("big_file_id")
++            return await self.download(file_id) if file_id else None
++        except Exception as exc:  # noqa: BLE001
++            print(f"[tg] آواتار کانال گرفته نشد: {exc}")
++            return None
++
+     async def member(self, chat_id: int, user_id: int) -> dict[str, Any]:
+         """وضعیت و دسترسی‌های یک کاربر در چت (مثلاً خود ربات)."""
+         try:
+diff --git a/worker/src/env.ts b/worker/src/env.ts
+index 98e93ee..55656d1 100644
+--- a/worker/src/env.ts
++++ b/worker/src/env.ts
+@@ -17,6 +17,8 @@ export interface Env {
+   TELEGRAM_WEBHOOK_SECRET?: string;
+   /** توکن مشترک Worker ↔ سرویس پایتون (secret) */
+   INTERNAL_TOKEN?: string;
++  /** کلید امضای فید RSS و صفحه‌ی پخش (secret؛ همان مقدار در GitHub Secrets) */
++  RSS_SECRET?: string;
+ }
+ 
+ /** پیامی که Worker برای سرویس پایتون می‌فرستد */
+@@ -33,6 +35,8 @@ export interface JobPayload {
+     username?: string;
+   };
+   message_id?: number;
++  /** file_id بزرگ‌ترین نسخه‌ی عکس پست (برای توضیح تصویر و برندسازی) */
++  photo_file_id?: string;
+   text?: string;
+   entities?: TelegramEntity[];
+   /** آیا این آپدیت، ویرایش پست قبلی است؟ */
+@@ -63,7 +67,7 @@ export interface ChannelPost {
+   caption?: string;
+   entities?: TelegramEntity[];
+   caption_entities?: TelegramEntity[];
+-  photo?: unknown;
++  photo?: { file_id: string }[];
+   video?: unknown;
+   document?: unknown;
+ }
+diff --git a/worker/src/index.ts b/worker/src/index.ts
+index 74667b1..214350d 100644
+--- a/worker/src/index.ts
++++ b/worker/src/index.ts
+@@ -1,3 +1,4 @@
++import { handlePublic } from "./public";
+ import type { Env, JobPayload, Update } from "./env";
+ import { getChannel, upsertChannel, reportJob } from "./settings";
+ import { bodyOf, looksLikeCommand } from "./telegram";
+@@ -97,6 +98,7 @@ async function onWebhook(request: Request, env: Env): Promise<Response> {
+       from: post.from,
+       message_id: post.message_id,
+       text,
++      photo_file_id: post.photo?.length ? post.photo[post.photo.length - 1].file_id : undefined,
+       entities: post.entities ?? post.caption_entities ?? [],
+       settings: settings as unknown as Record<string, unknown>,
+     };
+@@ -173,6 +175,10 @@ export default {
+         return json({ ok: true, service: "voicify-worker" });
+       }
+ 
++      // ── مسیرهای عمومی: صدا، فید RSS، صفحه‌ی پخش ──
++      const pub = await handlePublic(request, env, url);
++      if (pub) return pub;
++
+       // ── وب‌هوک تلگرام ──
+       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
+         return await onWebhook(request, env);
+diff --git a/worker/src/public.ts b/worker/src/public.ts
+new file mode 100644
+index 0000000..a7b39d9
+--- /dev/null
++++ b/worker/src/public.ts
+@@ -0,0 +1,105 @@
++/**
++ * مسیرهای عمومی (بدون INTERNAL_TOKEN) — رایگان و بدون میزبان جدا:
++ *   /audio/<file_id>        پروکسی صدای پست‌های ارسال‌شده (فقط file_idهایی که خود ربات فرستاده)
++ *   /rss/<chat>.xml?t=...   فید پادکست صوتی هر کانال (امضاشده)
++ *   /player/<chat>?t=...    صفحه‌ی پخش‌کننده‌ی صداها با کنترل سرعت (امضاشده)
++ *
++ * توکن ربات هیچ‌وقت به مرورگر نمی‌رسد: Worker فایل را از تلگرام می‌گیرد و استریم می‌کند.
++ */
++import type { Env } from "./env";
++
++const enc = new TextEncoder();
++
++/** توکن امضاشده‌ی یک کانال (۳۲ نویسه‌ی hex از HMAC-SHA256) */
++export async function tokenFor(secret: string, chatId: number): Promise<string> {
++  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
++  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(String(chatId)));
++  return [...new Uint8Array(sig)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
++}
++
++async function authorized(env: Env, chatId: number, token: string | null): Promise<boolean> {
++  if (!env.RSS_SECRET || !token) return false;
++  return token === (await tokenFor(env.RSS_SECRET, chatId));
++}
++
++function xml(s: string): string {
++  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
++}
++
++async function streamAudio(env: Env, fileId: string): Promise<Response> {
++  const known = await env.DB.prepare("SELECT 1 AS x FROM jobs WHERE voice_file_id = ? LIMIT 1")
++    .bind(fileId)
++    .first();
++  if (!known || !env.TELEGRAM_BOT_TOKEN) return new Response("not found", { status: 404 });
++
++  const info = await fetch(
++    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`
++  ).then((r) => r.json<{ ok: boolean; result?: { file_path?: string } }>());
++  const path = info.result?.file_path;
++  if (!info.ok || !path) return new Response("gone", { status: 410 });
++
++  const file = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
++  return new Response(file.body, {
++    status: file.status,
++    headers: { "content-type": "audio/ogg", "cache-control": "public, max-age=3600" },
++  });
++}
++
++async function voiceRows(env: Env, chat: number) {
++  const rows = await env.DB.prepare(
++    `SELECT voice_file_id, created_at FROM jobs
++     WHERE chat_id = ? AND voice_file_id IS NOT NULL AND status = 'done'
++     ORDER BY created_at DESC LIMIT 50`
++  )
++    .bind(chat)
++    .all<{ voice_file_id: string; created_at: string }>();
++  return rows.results ?? [];
++}
++
++async function feed(env: Env, url: URL, chat: number): Promise<Response> {
++  if (!(await authorized(env, chat, url.searchParams.get("t")))) return new Response("forbidden", { status: 403 });
++  const items = (await voiceRows(env, chat))
++    .map((r) => {
++      const pub = new Date(r.created_at.replace(" ", "T") + "Z").toUTCString();
++      return `<item><title>${xml(r.created_at)}</title><guid isPermaLink="false">${xml(r.voice_file_id)}</guid>` +
++        `<pubDate>${pub}</pubDate><enclosure url="${xml(url.origin)}/audio/${xml(r.voice_file_id)}" type="audio/ogg"/></item>`;
++    })
++    .join("");
++  const body = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>` +
++    `<title>Voicify — کانال ${chat}</title><description>پست‌های صوتی کانال</description>` +
++    `<link>${xml(url.origin)}</link>${items}</channel></rss>`;
++  return new Response(body, { headers: { "content-type": "application/rss+xml; charset=utf-8" } });
++}
++
++async function player(env: Env, url: URL, chat: number): Promise<Response> {
++  const token = url.searchParams.get("t");
++  if (!(await authorized(env, chat, token))) return new Response("forbidden", { status: 403 });
++  const rows = await voiceRows(env, chat);
++  const list = rows
++    .map((r) => `<li><span>${xml(r.created_at)}</span><audio controls preload="none" src="/audio/${xml(r.voice_file_id)}"></audio></li>`)
++    .join("");
++  const html = `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1"><title>Voicify — پخش</title>
++<style>body{font-family:system-ui,sans-serif;background:#14162b;color:#eee;margin:0;padding:16px}
++h1{font-size:20px}li{list-style:none;background:#1f2243;border-radius:12px;padding:12px;margin:10px 0;display:flex;flex-direction:column;gap:8px}
++audio{width:100%}span{font-size:13px;opacity:.8}.speed{margin:8px 0}</style></head><body>
++<h1>🎙️ Voicify — پست‌های صوتی</h1>
++<div class="speed">سرعت پخش: <select id="rate"><option value="0.75">۰٫۷۵</option><option value="1" selected>۱</option><option value="1.25">۱٫۲۵</option><option value="1.5">۱٫۵</option><option value="2">۲</option></select></div>
++<ul>${list || "<li>هنوز صدایی نیست.</li>"}</ul>
++<script>const r=document.getElementById('rate');r.onchange=()=>document.querySelectorAll('audio').forEach(a=>a.playbackRate=+r.value);
++document.querySelectorAll('audio').forEach(a=>a.addEventListener('play',()=>a.playbackRate=+r.value));</script>
++</body></html>`;
++  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
++}
++
++/** اگر مسیر عمومی باشد پاسخ می‌دهد؛ در غیر این صورت null. */
++export async function handlePublic(request: Request, env: Env, url: URL): Promise<Response | null> {
++  if (request.method !== "GET") return null;
++  const audio = url.pathname.match(/^\/audio\/([\w-]{8,200})$/);
++  if (audio) return streamAudio(env, audio[1]);
++  const rss = url.pathname.match(/^\/rss\/(-?\d+)\.xml$/);
++  if (rss) return feed(env, url, Number(rss[1]));
++  const pl = url.pathname.match(/^\/player\/(-?\d+)$/);
++  if (pl) return player(env, url, Number(pl[1]));
++  return null;
++}
+-- 
+2.43.0
+
