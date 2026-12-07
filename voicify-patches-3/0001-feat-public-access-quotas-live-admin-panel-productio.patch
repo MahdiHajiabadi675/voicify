@@ -1,0 +1,627 @@
+From 8c4357d70f4dcb52c7f4d530a5dbc31fbaa7f610 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 7 Dec 2026 22:33:14 +0330
+Subject: [PATCH] feat: public-access quotas, live admin panel, production-safe
+ state
+
+- Per-user daily limit (USER_DAILY_LIMIT) and global daily cap for the whole
+  service (GLOBAL_DAILY_CAP). Both are adjustable live via /admin.
+- /admin (owner only): status overview, guest on/off, cap and per-user limit.
+- /mystats: users see today's usage and remaining quota.
+- Users are told when their quota is exhausted, and when private access is off.
+- Live settings and usage counters are stored in D1 (kv table, usage_daily)
+  so they survive Actions runs; the local SQLite is only a dev fallback.
+- Worker: added /api/kv, /api/usage and /api/stats (the stats route was
+  previously called by the bot but missing from the Worker).
+- /voice accepts every voice in VOICE_MAP (new presets were rejected before).
+- Tests: scripts/test_quota.py.
+
+Co-Authored-By: Claude Haiku 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01RNzTYo2ht4SYZyaTC4cUmp
+---
+ .github/workflows/bot.yml       |   3 +
+ docs/DEPLOY_FA.md               |   4 +
+ scripts/test_quota.py           |  63 +++++++++++++
+ service/app/config.py           |   6 ++
+ service/app/engines/__init__.py |   1 +
+ service/app/handlers.py         | 115 +++++++++++++++++++----
+ service/app/store.py            | 160 ++++++++++++++++++++++++++++++++
+ worker/schema.sql               |   6 ++
+ worker/src/index.ts             |  69 ++++++++++++++
+ worker/src/settings.ts          |   8 ++
+ 10 files changed, 418 insertions(+), 17 deletions(-)
+ create mode 100644 scripts/test_quota.py
+
+diff --git a/.github/workflows/bot.yml b/.github/workflows/bot.yml
+index 2614362..5f42a69 100644
+--- a/.github/workflows/bot.yml
++++ b/.github/workflows/bot.yml
+@@ -84,5 +84,8 @@ jobs:
+           VOICE_MAX_CHARS: ${{ vars.VOICE_MAX_CHARS || '4000' }}
+           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+           GUEST_TTS: ${{ vars.GUEST_TTS || '1' }}
++          # سهمیه‌ی روزانه: هر کاربر در پیام خصوصی · کل سرویس (۰ = نامحدود)
++          USER_DAILY_LIMIT: ${{ vars.USER_DAILY_LIMIT || '0' }}
++          GLOBAL_DAILY_CAP: ${{ vars.GLOBAL_DAILY_CAP || '0' }}
+           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+         run: python scripts/gh_run.py
+diff --git a/docs/DEPLOY_FA.md b/docs/DEPLOY_FA.md
+index 7d3bc35..8d6383f 100644
+--- a/docs/DEPLOY_FA.md
++++ b/docs/DEPLOY_FA.md
+@@ -73,6 +73,10 @@
+ |---|---|
+ | `VIDEO_STYLE` | `karaoke` (پیش‌فرض) یا `static` |
+ | `GUEST_TTS` | `1` = کاربران عادی هم در پیام خصوصی صدا بگیرند · `0` = فقط تو |
++| `USER_DAILY_LIMIT` | سقف روزانه‌ی **هر کاربر** در پیام خصوصی (پیش‌فرض `0` = نامحدود) |
++| `GLOBAL_DAILY_CAP` | سقف روزانه‌ی **کل سرویس** روی همه‌ی کاربران و کانال‌ها (پیش‌فرض `0` = نامحدود). برای کنترل هزینه/سوءاستفاده پیشنهاد می‌شود یک عدد بگذارید |
++
++> این دو مقدار را با دستور `/admin` در پیام خصوصی هم می‌توانید بی‌درنگ تغییر دهید (بدون ری‌استارت): `/admin userlimit 20` · `/admin cap 500` · `/admin guest off`.
+ | `MAX_CHARS` | سقف طول هر قطعه در حالت **ویدیو** (پیش‌فرض `1400` — رندر سنگین است) |
+ | `VOICE_MAX_CHARS` | سقف طول هر قطعه در حالت **صدا** (پیش‌فرض `4000` — یک ویس می‌تواند بلند باشد) |
+ | `EDGE_RATE` | سرعتِ سراسریِ گفتار — مثل `-15%` (کندتر) یا `+5%` (سریع‌تر). خالی = لحنِ خودِ صدا |
+diff --git a/scripts/test_quota.py b/scripts/test_quota.py
+new file mode 100644
+index 0000000..5257cce
+--- /dev/null
++++ b/scripts/test_quota.py
+@@ -0,0 +1,63 @@
++"""تست سهمیه‌ها و تنظیمات زنده (حالت محلی، بدون شبکه).
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_quota.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-test-")
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import store  # noqa: E402
++
++FAILS: list[str] = []
++
++
++def run(coro):
++    return asyncio.run(coro)
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++G = store.GLOBAL_KEY
++
++print("سهمیه‌ی کاربر:")
++check("تبدیل اول با سقف 2 مجاز است", run(store.reserve([(111, 2), (G, 0)])) is None)
++check("تبدیل دوم مجاز است", run(store.reserve([(111, 2), (G, 0)])) is None)
++check("تبدیل سوم رد می‌شود", run(store.reserve([(111, 2), (G, 0)])) == 0)
++check("کاربر دیگر تحت تأثیر نیست", run(store.reserve([(222, 2), (G, 0)])) is None)
++
++print("سقف کل سرویس:")
++check("تبدیل اول از سقف کل ۳ مجاز", run(store.reserve([(333, 0), (G, 3)])) is None)
++check("تبدیل دوم مجاز", run(store.reserve([(444, 0), (G, 3)])) is None)
++check("تبدیل سوم مجاز", run(store.reserve([(555, 0), (G, 3)])) is None)
++check("تبدیل چهارم به‌خاطر سقف کل رد می‌شود", run(store.reserve([(666, 5), (G, 3)])) == 1)
++check("رد شدن به‌خاطر سقف کل، سهمیه‌ی کاربر را مصرف نمی‌کند",
++      run(store.used_today(666)) == 0, run(store.used_today(666)))
++
++print("تنظیمات زنده:")
++check("مقدار پیش‌فرض برمی‌گردد", run(store.get_kv("guest_tts", True)) is True)
++run(store.set_kv("guest_tts", False))
++check("بعد از تغییر، مقدار جدید خوانده می‌شود", run(store.get_kv("guest_tts", True)) is False)
++run(store.set_kv("global_daily_cap", 50))
++check("عدد هم ذخیره می‌شود", run(store.get_kv("global_daily_cap", 0)) == 50)
++
++print("آمار ادمین:")
++ov = run(store.admin_overview())
++check("جمع تبدیل‌های امروز سرویس شمرده شده", ov["global_today"] == 3, ov)
++
++print()
++if FAILS:
++    print(f"❌ {len(FAILS)} تست ناموفق")
++    sys.exit(1)
++print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/service/app/config.py b/service/app/config.py
+index 220644a..dbadecf 100644
+--- a/service/app/config.py
++++ b/service/app/config.py
+@@ -76,6 +76,10 @@ class Config:
+     # آیا کاربران عادی هم بتوانند در پیام خصوصی متن بفرستند و صدا بگیرند؟
+     # 0 = خیر (فقط مالک) — جلوگیری از مصرف بی‌جهت Actions
+     guest_tts: bool = True
++    # سقف روزانهٔ هر کاربر در پیام خصوصی (۰ = نامحدود)
++    user_daily_limit: int = 0
++    # سقف روزانهٔ کل سرویس روی همه‌ی کاربران/کانال‌ها (۰ = نامحدود)
++    global_daily_cap: int = 0
+ 
+     # صف داخلی سرویس
+     queue_size: int = 200
+@@ -127,6 +131,8 @@ _config = Config(
+     video_style=(os.getenv("VIDEO_STYLE", "karaoke").strip().lower() or "karaoke"),
+     admin_ids=_ids(os.getenv("ADMIN_IDS", "")),
+     guest_tts=_bool(os.getenv("GUEST_TTS"), True),
++    user_daily_limit=int(os.getenv("USER_DAILY_LIMIT", "0") or 0),
++    global_daily_cap=int(os.getenv("GLOBAL_DAILY_CAP", "0") or 0),
+     queue_size=int(os.getenv("QUEUE_SIZE", "200")),
+ )
+ 
+diff --git a/service/app/engines/__init__.py b/service/app/engines/__init__.py
+index d099848..dc36fdb 100644
+--- a/service/app/engines/__init__.py
++++ b/service/app/engines/__init__.py
+@@ -22,6 +22,7 @@ from typing import Awaitable, Callable
+ 
+ from ..config import CFG
+ from .edge import (
++    VOICE_MAP,
+     resolve_tune,
+     resolve_voice,
+     synthesize_edge,
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index eea04c3..e7ed3ce 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -100,7 +100,8 @@ USER_HELP_TEXT = (
+     "/help — همین راهنما\n"
+     "/ping — تست اتصال\n"
+     "/status — وضعیت\n"
+-    "/whoami — نمایش آیدی تلگرام شما\n\n"
++    "/whoami — نمایش آیدی تلگرام شما\n"
++    "/mystats — آمار و سهمیه‌ی باقی‌مانده‌ی امروز شما\n\n"
+     "⚙️ تنظیمات و پنل مدیریت فقط برای مدیر ربات در دسترس است."
+ )
+ 
+@@ -175,6 +176,11 @@ _VOICE_NAMES = {
+ }
+ 
+ 
++def _na(value: Any) -> str:
++    """مقدار ناموجود (مثلاً آمار محلی در حالت تولید) → «—»."""
++    return "—" if value is None else str(value)
++
++
+ async def _voice_info(voice: str, media_path) -> str:
+     """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
+     name = _VOICE_NAMES.get(voice, voice or "")
+@@ -207,10 +213,17 @@ async def handle_post(payload: dict[str, Any]) -> None:
+ 
+     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
+     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
+-    if str(chat.get("type") or "") == "private":
++    is_private = str(chat.get("type") or "") == "private"
++    if is_private:
+         sender = _sender(payload)
+-        if sender not in CFG.admin_ids and not CFG.guest_tts:
++        guest_on = bool((await store.get_kv("guest_tts", CFG.guest_tts)))
++        if sender not in CFG.admin_ids and not guest_on:
+             print(f"[access] پیام خصوصی کاربر غیرمجاز {sender} نادیده گرفته شد")
++            await _tg().send_message(
++                chat_id,
++                "🔒 تبدیل متن در پیام خصوصی فعلاً برای همه غیرفعال است.",
++                reply_to=message_id,
++            )
+             return
+ 
+     prepared = textprep.prepare(text, str(settings.get("voice_id", "auto")))
+@@ -225,9 +238,28 @@ async def handle_post(payload: dict[str, Any]) -> None:
+     mode = str(settings.get("mode", "voice"))
+     limit = CFG.voice_max_chars if mode == "voice" else CFG.max_chars
+ 
+-    # سقف روزانه
+-    if not store.quota_ok(chat_id, int(settings.get("daily_limit", 0) or 0)):
+-        print(f"[quota] سقف روزانه کانال {chat_id} رسید — رد شد")
++    # ── سهمیه‌ها ──
++    # کانال: سقف روزانه‌ی همان کانال (تنظیمات کانال).
++    # پیام خصوصی: سقف هر کاربر (پنل ادمین یا USER_DAILY_LIMIT، وگرنه سقف سراسری تنظیمات).
++    # همیشه: سقف کل سرویس (پنل ادمین یا GLOBAL_DAILY_CAP).
++    if is_private:
++        user_limit = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0) or int(
++            settings.get("daily_limit", 0) or 0
++        )
++    else:
++        user_limit = int(settings.get("daily_limit", 0) or 0)
++    global_cap = int((await store.get_kv("global_daily_cap", CFG.global_daily_cap)) or 0)
++
++    hit = await store.reserve([(chat_id, user_limit), (store.GLOBAL_KEY, global_cap)])
++    if hit is not None:
++        print(f"[quota] سهمیه‌ی {'کاربر/کانال' if hit == 0 else 'کل سرویس'} برای {chat_id} پر است — رد شد")
++        if is_private:
++            text_msg = (
++                "⛔ سقف روزانه‌ی شما تمام شده است. فردا دوباره امتحان کنید. (/mystats)"
++                if hit == 0
++                else "⛔ ظرفیت امروز سرویس تمام شده است. فردا دوباره امتحان کنید."
++            )
++            await _tg().send_message(chat_id, text_msg, reply_to=message_id)
+         return
+ 
+     job_id = store.start_job(chat_id, message_id, len(text), mode)
+@@ -438,6 +470,64 @@ async def handle_command(payload: dict[str, Any]) -> None:
+         return
+ 
+     # ── مانیتورینگ ──
++    if command == "mystats":
++        s = await store.fetch_stats(chat_id)
++        used_today = await store.used_today(chat_id)
++        limit = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0) or int(
++            settings.get("daily_limit", 0) or 0
++        )
++        totals = (s.get("totals") or {}) if s.get("ok", True) else {}
++        left = "نامحدود" if not limit else str(max(limit - used_today, 0))
++        await _tg().send_message(
++            chat_id,
++            f"📊 آمار شما\n"
++            f"امروز: {used_today} تبدیل\n"
++            f"باقی‌مانده‌ی امروز: {left}\n"
++            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}",
++            reply_to=reply_to,
++        )
++        return
++
++    if command == "admin":
++        if role != "owner":
++            await _tg().send_message(chat_id, DENY_TEXT, parse_mode="Markdown", reply_to=reply_to)
++            return
++        sub_parts = arg.split(maxsplit=1)
++        sub = sub_parts[0].lower() if sub_parts else ""
++        val = sub_parts[1].strip().lower() if len(sub_parts) > 1 else ""
++        note = ""
++        if sub == "guest" and val in {"on", "off"}:
++            await store.set_kv("guest_tts", val == "on")
++            note = f"✅ پیام خصوصی برای همه: {'روشن' if val == 'on' else 'خاموش'}\n\n"
++        elif sub == "cap" and val.isdigit():
++            await store.set_kv("global_daily_cap", int(val))
++            note = f"✅ سقف کل سرویس روزانه: {val} (۰ = نامحدود)\n\n"
++        elif sub == "userlimit" and val.isdigit():
++            await store.set_kv("user_daily_limit", int(val))
++            note = f"✅ سقف روزانه‌ی هر کاربر: {val} (۰ = نامحدود)\n\n"
++        elif sub:
++            note = "دستور نامعتبر. نمونه: /admin guest off · /admin cap 500 · /admin userlimit 20\n\n"
++
++        ov = await store.admin_overview()
++        guest = bool((await store.get_kv("guest_tts", CFG.guest_tts)))
++        gcap = int((await store.get_kv("global_daily_cap", CFG.global_daily_cap)) or 0)
++        ulim = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0)
++        text_out = (
++            note
++            + "👑 پنل مدیریت Voicify\n\n"
++            + f"پیام خصوصی برای همه: {'روشن' if guest else 'خاموش'}\n"
++            + f"سقف کل سرویس: {gcap or 'نامحدود'} · امروز: {ov['global_today']}\n"
++            + f"سقف هر کاربر: {ulim or 'نامحدود'} · کاربران امروز: {_na(ov['users_today'])}\n"
++            + f"کانال‌ها: {_na(ov['channels'])}\n"
++            + f"کل تبدیل‌ها: {_na(ov['jobs_total'])} · ناموفق: {_na(ov['jobs_failed'])}\n\n"
++            + "فرمان‌ها:\n"
++            + "`/admin guest on|off`\n"
++            + "`/admin cap 500` (۰ = بی‌سقف)\n"
++            + "`/admin userlimit 20` (۰ = بی‌سقف)"
++        )
++        await _tg().send_message(chat_id, text_out, parse_mode="Markdown", reply_to=reply_to)
++        return
++
+     if command == "jobs":
+         await _tg().send_message(
+             chat_id,
+@@ -477,20 +567,11 @@ async def handle_command(payload: dict[str, Any]) -> None:
+         return
+ 
+     if command == "voice":
+-        valid = {
+-            "auto",
+-            "fa-dilara",
+-            "fa-dilara-slow",
+-            "fa-dilara-deep",
+-            "fa-farid",
+-            "en-aria",
+-            "en-guy",
+-            "en-jenny",
+-        }
++        valid = {"auto", *engines.VOICE_MAP.keys()}
+         if arg.lower() not in valid:
+             await _tg().send_message(
+                 chat_id,
+-                "فرمت: /voice auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid",
++                "فرمت: /voice " + "|".join(sorted(valid)),
+                 reply_to=reply_to,
+             )
+             return
+diff --git a/service/app/store.py b/service/app/store.py
+index 058e14c..9726bd7 100644
+--- a/service/app/store.py
++++ b/service/app/store.py
+@@ -69,6 +69,10 @@ def _db() -> sqlite3.Connection:
+               count   INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (chat_id, day)
+             );
++            CREATE TABLE IF NOT EXISTS kv (
++              k TEXT PRIMARY KEY,
++              v TEXT
++            );
+             CREATE TABLE IF NOT EXISTS renders (
+               chat_id    INTEGER NOT NULL,
+               message_id INTEGER NOT NULL,
+@@ -209,6 +213,162 @@ def _today() -> str:
+     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+ 
+ 
++# کلید شمارشگر کل سرویس در usage_daily (چون chat_id واقعی هیچ‌وقت منفی نیست)
++GLOBAL_KEY = -1
++
++
++async def _worker_get(path: str) -> Any:
++    r = await _client().get(
++        f"{CFG.worker_api_url}{path}",
++        headers={"x-internal-token": CFG.worker_internal_token},
++    )
++    r.raise_for_status()
++    return r.json()
++
++
++async def _worker_put(path: str, body: dict[str, Any]) -> Any:
++    r = await _client().put(
++        f"{CFG.worker_api_url}{path}",
++        json=body,
++        headers={"x-internal-token": CFG.worker_internal_token},
++    )
++    r.raise_for_status()
++    return r.json()
++
++
++async def get_kv(key: str, default: Any = None) -> Any:
++    """تنظیم زنده‌ی سرویس (سقف‌ها، پیام خصوصی).
++
++    ⚠️ در حالت تولید (Actions) SQLite محلی بین اجراها پاک می‌شود؛ پس
++    مقدار باید در D1 (Worker) ذخیره شود، وگرنه تغییرات /admin از دست می‌رفت.
++    """
++    if PRODUCTION_MODE:
++        try:
++            data = await _worker_get(f"/api/kv/{key}")
++            value = data.get("value")
++            return default if value is None else value
++        except Exception as exc:  # noqa: BLE001
++            print(f"[store] خواندن kv از Worker شکست خورد ({key}): {exc}")
++            return default
++
++    conn = _db()
++    with _lock:
++        row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
++    if row is None or row["v"] is None:
++        return default
++    try:
++        return json.loads(row["v"])
++    except (ValueError, TypeError):
++        return default
++
++
++async def set_kv(key: str, value: Any) -> None:
++    if PRODUCTION_MODE:
++        try:
++            await _worker_put(f"/api/kv/{key}", {"value": value})
++            return
++        except Exception as exc:  # noqa: BLE001
++            print(f"[store] نوشتن kv در Worker شکست خورد ({key}): {exc}")
++
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
++            (key, json.dumps(value)),
++        )
++        conn.commit()
++
++
++def _used(conn: sqlite3.Connection, key: int) -> int:
++    row = conn.execute(
++        "SELECT count FROM usage_daily WHERE chat_id = ? AND day = ?", (key, _today())
++    ).fetchone()
++    return int(row["count"]) if row else 0
++
++
++async def used_today(key: int) -> int:
++    """تعداد تبدیل‌های امروزِ یک کلید (chat_id کاربر/کانال یا GLOBAL_KEY)."""
++    if PRODUCTION_MODE:
++        try:
++            data = await _worker_get(f"/api/usage/{key}")
++            return int(data.get("count", 0))
++        except Exception as exc:  # noqa: BLE001
++            print(f"[store] خواندن مصرف از Worker شکست خورد ({key}): {exc}")
++            return 0
++    conn = _db()
++    with _lock:
++        return _used(conn, key)
++
++
++async def reserve(pairs: list[tuple[int, int]]) -> int | None:
++    """بررسی سهمیه‌ها قبل از شروع کار.
++
++    برمی‌گرداند: None = جا هست؛ اندیس اولین سقفِ پر (۰ = کاربر/کانال، ۱ = کل سرویس).
++    سقف ۰ یعنی نامحدود.
++
++    ⚠️ در حالت تولید مصرف فقط بعد از موفقیت (از طریق reportJob در Worker) ثبت
++    می‌شود، پس سقف نرم است: چند پیامِ هم‌زمان ممکن است کمی از سقف رد شوند.
++    برای سهمیه‌های سخت‌گیرانه باید رزرو در Worker/Durable Object انجام شود.
++    """
++    if PRODUCTION_MODE:
++        for i, (key, limit) in enumerate(pairs):
++            if limit and limit > 0 and await used_today(key) >= limit:
++                return i
++        return None
++
++    conn = _db()
++    with _lock:
++        for i, (key, limit) in enumerate(pairs):
++            if limit and limit > 0 and _used(conn, key) >= limit:
++                return i
++        for key, limit in pairs:
++            if not (limit and limit > 0):
++                continue
++            if _used(conn, key):
++                conn.execute(
++                    "UPDATE usage_daily SET count = count + 1 WHERE chat_id = ? AND day = ?",
++                    (key, _today()),
++                )
++            else:
++                conn.execute(
++                    "INSERT INTO usage_daily (chat_id, day, count) VALUES (?, ?, 1)",
++                    (key, _today()),
++                )
++        conn.commit()
++    return None
++
++
++async def admin_overview() -> dict[str, Any]:
++    """خلاصه‌ی سرویس برای پنل ادمین.
++
++    در حالت تولید، شمارش کانال/کاربر در D1 است و از اینجا در دسترس نیست؛
++    مقدارهای ناموجود None برمی‌گردند.
++    """
++    global_today = await used_today(GLOBAL_KEY)
++    if PRODUCTION_MODE:
++        return {"global_today": global_today, "channels": None,
++                "jobs_total": None, "jobs_failed": None, "users_today": None}
++
++    conn = _db()
++    with _lock:
++        channels = conn.execute("SELECT COUNT(*) c FROM channels").fetchone()["c"]
++        jobs_total = conn.execute("SELECT COUNT(*) c FROM jobs").fetchone()["c"]
++        jobs_failed = conn.execute(
++            "SELECT COUNT(*) c FROM jobs WHERE status = 'failed'"
++        ).fetchone()["c"]
++        users_today = conn.execute(
++            "SELECT COUNT(*) c FROM usage_daily WHERE day = ? AND chat_id > 0",
++            (_today(),),
++        ).fetchone()["c"]
++    return {
++        "channels": int(channels),
++        "jobs_total": int(jobs_total),
++        "jobs_failed": int(jobs_failed),
++        "users_today": int(users_today),
++        "global_today": global_today,
++    }
++
++
+ def quota_ok(chat_id: int, limit: int) -> bool:
+     """سقف روزانه تبدیل هر کانال. limit=0 یعنی نامحدود."""
+     if not limit or limit <= 0:
+diff --git a/worker/schema.sql b/worker/schema.sql
+index 28570af..0ea9190 100644
+--- a/worker/schema.sql
++++ b/worker/schema.sql
+@@ -51,3 +51,9 @@ CREATE TABLE IF NOT EXISTS usage_daily (
+   count   INTEGER NOT NULL DEFAULT 0,
+   PRIMARY KEY (chat_id, day)
+ );
++
++-- تنظیمات زنده‌ی سرویس (سقف‌ها، پیام خصوصی) — از پنل /admin تغییر می‌کند
++CREATE TABLE IF NOT EXISTS kv (
++  k TEXT PRIMARY KEY,
++  v TEXT NOT NULL
++);
+diff --git a/worker/src/index.ts b/worker/src/index.ts
+index a6736af..b2350a5 100644
+--- a/worker/src/index.ts
++++ b/worker/src/index.ts
+@@ -167,6 +167,75 @@ export default {
+           return json({ ok: true });
+         }
+ 
++        // تنظیمات زنده (مثلاً سقف‌ها و پیام خصوصی از پنل /admin)
++        const kvm = url.pathname.match(/^\/api\/kv\/([\w-]{1,64})$/);
++        if (kvm) {
++          const key = kvm[1];
++          if (request.method === "GET") {
++            const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?")
++              .bind(key)
++              .first<{ v: string }>();
++            return json({ value: row ? JSON.parse(row.v) : null });
++          }
++          if (request.method === "PUT" || request.method === "POST") {
++            const body = (await request.json()) as { value: unknown };
++            const v = JSON.stringify(body.value ?? null);
++            await env.DB.prepare(
++              `INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`
++            )
++              .bind(key, v)
++              .run();
++            return json({ ok: true, value: body.value ?? null });
++          }
++        }
++
++        // مصرف امروز یک کلید (chat_id کاربر/کانال، یا -1 برای کل سرویس)
++        const um = url.pathname.match(/^\/api\/usage\/(-?\d+)$/);
++        if (um && request.method === "GET") {
++          const day = new Date().toISOString().slice(0, 10);
++          const row = await env.DB.prepare(
++            "SELECT count FROM usage_daily WHERE chat_id = ? AND day = ?"
++          )
++            .bind(Number(um[1]), day)
++            .first<{ count: number }>();
++          return json({ count: row?.count ?? 0 });
++        }
++
++        // آمار: مجموع، روزانه، و آخرین تبدیل‌ها (-1 یا 0 = کل سرویس)
++        if (url.pathname === "/api/stats" && request.method === "GET") {
++          const chat = Number(url.searchParams.get("chat") ?? "0");
++          const days = Math.min(90, Math.max(1, Number(url.searchParams.get("days") ?? "14")));
++          const where = chat > 0 ? "WHERE chat_id = ?" : "";
++          const bind = chat > 0 ? [chat] : [];
++          const totals = await env.DB.prepare(
++            `SELECT COUNT(*) AS total,
++                    COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
++                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
++             FROM jobs ${where}`
++          )
++            .bind(...bind)
++            .first();
++          const daily = await env.DB.prepare(
++            `SELECT day, count FROM usage_daily ${chat > 0 ? "WHERE chat_id = ?" : "WHERE chat_id = -1"}
++             ORDER BY day DESC LIMIT ?`
++          )
++            .bind(...(chat > 0 ? [chat, days] : [days]))
++            .all();
++          const recent = await env.DB.prepare(
++            `SELECT status, mode, engine, chars, seconds, error, message_id, created_at, finished_at
++             FROM jobs ${where} ORDER BY created_at DESC LIMIT 12`
++          )
++            .bind(...bind)
++            .all();
++          return json({
++            ok: true,
++            chat,
++            totals,
++            daily: daily.results ?? [],
++            recent: recent.results ?? [],
++          });
++        }
++
+         const m = url.pathname.match(/^\/api\/channels\/(-?\d+)$/);
+         if (m) {
+           const chatId = Number(m[1]);
+diff --git a/worker/src/settings.ts b/worker/src/settings.ts
+index 2103a48..6334d45 100644
+--- a/worker/src/settings.ts
++++ b/worker/src/settings.ts
+@@ -155,6 +155,14 @@ export async function reportJob(
+       )
+       .bind(body.chat_id, day)
+       .run();
++    // شمارنده‌ی کل سرویس (برای سقف GLOBAL_DAILY_CAP)
++    await db
++      .prepare(
++        `INSERT INTO usage_daily (chat_id, day, count) VALUES (-1, ?, 1)
++         ON CONFLICT(chat_id, day) DO UPDATE SET count = count + 1`
++      )
++      .bind(day)
++      .run();
+   }
+ }
+ 
+-- 
+2.43.0
+

@@ -69,6 +69,10 @@ def _db() -> sqlite3.Connection:
               count   INTEGER NOT NULL DEFAULT 0,
               PRIMARY KEY (chat_id, day)
             );
+            CREATE TABLE IF NOT EXISTS kv (
+              k TEXT PRIMARY KEY,
+              v TEXT
+            );
             CREATE TABLE IF NOT EXISTS renders (
               chat_id    INTEGER NOT NULL,
               message_id INTEGER NOT NULL,
@@ -207,6 +211,162 @@ def _now() -> str:
 
 def _today() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+
+
+# کلید شمارشگر کل سرویس در usage_daily (چون chat_id واقعی هیچ‌وقت منفی نیست)
+GLOBAL_KEY = -1
+
+
+async def _worker_get(path: str) -> Any:
+    r = await _client().get(
+        f"{CFG.worker_api_url}{path}",
+        headers={"x-internal-token": CFG.worker_internal_token},
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+async def _worker_put(path: str, body: dict[str, Any]) -> Any:
+    r = await _client().put(
+        f"{CFG.worker_api_url}{path}",
+        json=body,
+        headers={"x-internal-token": CFG.worker_internal_token},
+    )
+    r.raise_for_status()
+    return r.json()
+
+
+async def get_kv(key: str, default: Any = None) -> Any:
+    """تنظیم زنده‌ی سرویس (سقف‌ها، پیام خصوصی).
+
+    ⚠️ در حالت تولید (Actions) SQLite محلی بین اجراها پاک می‌شود؛ پس
+    مقدار باید در D1 (Worker) ذخیره شود، وگرنه تغییرات /admin از دست می‌رفت.
+    """
+    if PRODUCTION_MODE:
+        try:
+            data = await _worker_get(f"/api/kv/{key}")
+            value = data.get("value")
+            return default if value is None else value
+        except Exception as exc:  # noqa: BLE001
+            print(f"[store] خواندن kv از Worker شکست خورد ({key}): {exc}")
+            return default
+
+    conn = _db()
+    with _lock:
+        row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
+    if row is None or row["v"] is None:
+        return default
+    try:
+        return json.loads(row["v"])
+    except (ValueError, TypeError):
+        return default
+
+
+async def set_kv(key: str, value: Any) -> None:
+    if PRODUCTION_MODE:
+        try:
+            await _worker_put(f"/api/kv/{key}", {"value": value})
+            return
+        except Exception as exc:  # noqa: BLE001
+            print(f"[store] نوشتن kv در Worker شکست خورد ({key}): {exc}")
+
+    conn = _db()
+    with _lock:
+        conn.execute(
+            "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+            (key, json.dumps(value)),
+        )
+        conn.commit()
+
+
+def _used(conn: sqlite3.Connection, key: int) -> int:
+    row = conn.execute(
+        "SELECT count FROM usage_daily WHERE chat_id = ? AND day = ?", (key, _today())
+    ).fetchone()
+    return int(row["count"]) if row else 0
+
+
+async def used_today(key: int) -> int:
+    """تعداد تبدیل‌های امروزِ یک کلید (chat_id کاربر/کانال یا GLOBAL_KEY)."""
+    if PRODUCTION_MODE:
+        try:
+            data = await _worker_get(f"/api/usage/{key}")
+            return int(data.get("count", 0))
+        except Exception as exc:  # noqa: BLE001
+            print(f"[store] خواندن مصرف از Worker شکست خورد ({key}): {exc}")
+            return 0
+    conn = _db()
+    with _lock:
+        return _used(conn, key)
+
+
+async def reserve(pairs: list[tuple[int, int]]) -> int | None:
+    """بررسی سهمیه‌ها قبل از شروع کار.
+
+    برمی‌گرداند: None = جا هست؛ اندیس اولین سقفِ پر (۰ = کاربر/کانال، ۱ = کل سرویس).
+    سقف ۰ یعنی نامحدود.
+
+    ⚠️ در حالت تولید مصرف فقط بعد از موفقیت (از طریق reportJob در Worker) ثبت
+    می‌شود، پس سقف نرم است: چند پیامِ هم‌زمان ممکن است کمی از سقف رد شوند.
+    برای سهمیه‌های سخت‌گیرانه باید رزرو در Worker/Durable Object انجام شود.
+    """
+    if PRODUCTION_MODE:
+        for i, (key, limit) in enumerate(pairs):
+            if limit and limit > 0 and await used_today(key) >= limit:
+                return i
+        return None
+
+    conn = _db()
+    with _lock:
+        for i, (key, limit) in enumerate(pairs):
+            if limit and limit > 0 and _used(conn, key) >= limit:
+                return i
+        for key, limit in pairs:
+            if not (limit and limit > 0):
+                continue
+            if _used(conn, key):
+                conn.execute(
+                    "UPDATE usage_daily SET count = count + 1 WHERE chat_id = ? AND day = ?",
+                    (key, _today()),
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO usage_daily (chat_id, day, count) VALUES (?, ?, 1)",
+                    (key, _today()),
+                )
+        conn.commit()
+    return None
+
+
+async def admin_overview() -> dict[str, Any]:
+    """خلاصه‌ی سرویس برای پنل ادمین.
+
+    در حالت تولید، شمارش کانال/کاربر در D1 است و از اینجا در دسترس نیست؛
+    مقدارهای ناموجود None برمی‌گردند.
+    """
+    global_today = await used_today(GLOBAL_KEY)
+    if PRODUCTION_MODE:
+        return {"global_today": global_today, "channels": None,
+                "jobs_total": None, "jobs_failed": None, "users_today": None}
+
+    conn = _db()
+    with _lock:
+        channels = conn.execute("SELECT COUNT(*) c FROM channels").fetchone()["c"]
+        jobs_total = conn.execute("SELECT COUNT(*) c FROM jobs").fetchone()["c"]
+        jobs_failed = conn.execute(
+            "SELECT COUNT(*) c FROM jobs WHERE status = 'failed'"
+        ).fetchone()["c"]
+        users_today = conn.execute(
+            "SELECT COUNT(*) c FROM usage_daily WHERE day = ? AND chat_id > 0",
+            (_today(),),
+        ).fetchone()["c"]
+    return {
+        "channels": int(channels),
+        "jobs_total": int(jobs_total),
+        "jobs_failed": int(jobs_failed),
+        "users_today": int(users_today),
+        "global_today": global_today,
+    }
 
 
 def quota_ok(chat_id: int, limit: int) -> bool:

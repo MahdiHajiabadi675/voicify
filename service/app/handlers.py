@@ -100,7 +100,8 @@ USER_HELP_TEXT = (
     "/help — همین راهنما\n"
     "/ping — تست اتصال\n"
     "/status — وضعیت\n"
-    "/whoami — نمایش آیدی تلگرام شما\n\n"
+    "/whoami — نمایش آیدی تلگرام شما\n"
+    "/mystats — آمار و سهمیه‌ی باقی‌مانده‌ی امروز شما\n\n"
     "⚙️ تنظیمات و پنل مدیریت فقط برای مدیر ربات در دسترس است."
 )
 
@@ -175,6 +176,11 @@ _VOICE_NAMES = {
 }
 
 
+def _na(value: Any) -> str:
+    """مقدار ناموجود (مثلاً آمار محلی در حالت تولید) → «—»."""
+    return "—" if value is None else str(value)
+
+
 async def _voice_info(voice: str, media_path) -> str:
     """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
     name = _VOICE_NAMES.get(voice, voice or "")
@@ -207,10 +213,17 @@ async def handle_post(payload: dict[str, Any]) -> None:
 
     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
-    if str(chat.get("type") or "") == "private":
+    is_private = str(chat.get("type") or "") == "private"
+    if is_private:
         sender = _sender(payload)
-        if sender not in CFG.admin_ids and not CFG.guest_tts:
+        guest_on = bool((await store.get_kv("guest_tts", CFG.guest_tts)))
+        if sender not in CFG.admin_ids and not guest_on:
             print(f"[access] پیام خصوصی کاربر غیرمجاز {sender} نادیده گرفته شد")
+            await _tg().send_message(
+                chat_id,
+                "🔒 تبدیل متن در پیام خصوصی فعلاً برای همه غیرفعال است.",
+                reply_to=message_id,
+            )
             return
 
     prepared = textprep.prepare(text, str(settings.get("voice_id", "auto")))
@@ -225,9 +238,28 @@ async def handle_post(payload: dict[str, Any]) -> None:
     mode = str(settings.get("mode", "voice"))
     limit = CFG.voice_max_chars if mode == "voice" else CFG.max_chars
 
-    # سقف روزانه
-    if not store.quota_ok(chat_id, int(settings.get("daily_limit", 0) or 0)):
-        print(f"[quota] سقف روزانه کانال {chat_id} رسید — رد شد")
+    # ── سهمیه‌ها ──
+    # کانال: سقف روزانه‌ی همان کانال (تنظیمات کانال).
+    # پیام خصوصی: سقف هر کاربر (پنل ادمین یا USER_DAILY_LIMIT، وگرنه سقف سراسری تنظیمات).
+    # همیشه: سقف کل سرویس (پنل ادمین یا GLOBAL_DAILY_CAP).
+    if is_private:
+        user_limit = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0) or int(
+            settings.get("daily_limit", 0) or 0
+        )
+    else:
+        user_limit = int(settings.get("daily_limit", 0) or 0)
+    global_cap = int((await store.get_kv("global_daily_cap", CFG.global_daily_cap)) or 0)
+
+    hit = await store.reserve([(chat_id, user_limit), (store.GLOBAL_KEY, global_cap)])
+    if hit is not None:
+        print(f"[quota] سهمیه‌ی {'کاربر/کانال' if hit == 0 else 'کل سرویس'} برای {chat_id} پر است — رد شد")
+        if is_private:
+            text_msg = (
+                "⛔ سقف روزانه‌ی شما تمام شده است. فردا دوباره امتحان کنید. (/mystats)"
+                if hit == 0
+                else "⛔ ظرفیت امروز سرویس تمام شده است. فردا دوباره امتحان کنید."
+            )
+            await _tg().send_message(chat_id, text_msg, reply_to=message_id)
         return
 
     job_id = store.start_job(chat_id, message_id, len(text), mode)
@@ -438,6 +470,64 @@ async def handle_command(payload: dict[str, Any]) -> None:
         return
 
     # ── مانیتورینگ ──
+    if command == "mystats":
+        s = await store.fetch_stats(chat_id)
+        used_today = await store.used_today(chat_id)
+        limit = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0) or int(
+            settings.get("daily_limit", 0) or 0
+        )
+        totals = (s.get("totals") or {}) if s.get("ok", True) else {}
+        left = "نامحدود" if not limit else str(max(limit - used_today, 0))
+        await _tg().send_message(
+            chat_id,
+            f"📊 آمار شما\n"
+            f"امروز: {used_today} تبدیل\n"
+            f"باقی‌مانده‌ی امروز: {left}\n"
+            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}",
+            reply_to=reply_to,
+        )
+        return
+
+    if command == "admin":
+        if role != "owner":
+            await _tg().send_message(chat_id, DENY_TEXT, parse_mode="Markdown", reply_to=reply_to)
+            return
+        sub_parts = arg.split(maxsplit=1)
+        sub = sub_parts[0].lower() if sub_parts else ""
+        val = sub_parts[1].strip().lower() if len(sub_parts) > 1 else ""
+        note = ""
+        if sub == "guest" and val in {"on", "off"}:
+            await store.set_kv("guest_tts", val == "on")
+            note = f"✅ پیام خصوصی برای همه: {'روشن' if val == 'on' else 'خاموش'}\n\n"
+        elif sub == "cap" and val.isdigit():
+            await store.set_kv("global_daily_cap", int(val))
+            note = f"✅ سقف کل سرویس روزانه: {val} (۰ = نامحدود)\n\n"
+        elif sub == "userlimit" and val.isdigit():
+            await store.set_kv("user_daily_limit", int(val))
+            note = f"✅ سقف روزانه‌ی هر کاربر: {val} (۰ = نامحدود)\n\n"
+        elif sub:
+            note = "دستور نامعتبر. نمونه: /admin guest off · /admin cap 500 · /admin userlimit 20\n\n"
+
+        ov = await store.admin_overview()
+        guest = bool((await store.get_kv("guest_tts", CFG.guest_tts)))
+        gcap = int((await store.get_kv("global_daily_cap", CFG.global_daily_cap)) or 0)
+        ulim = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0)
+        text_out = (
+            note
+            + "👑 پنل مدیریت Voicify\n\n"
+            + f"پیام خصوصی برای همه: {'روشن' if guest else 'خاموش'}\n"
+            + f"سقف کل سرویس: {gcap or 'نامحدود'} · امروز: {ov['global_today']}\n"
+            + f"سقف هر کاربر: {ulim or 'نامحدود'} · کاربران امروز: {_na(ov['users_today'])}\n"
+            + f"کانال‌ها: {_na(ov['channels'])}\n"
+            + f"کل تبدیل‌ها: {_na(ov['jobs_total'])} · ناموفق: {_na(ov['jobs_failed'])}\n\n"
+            + "فرمان‌ها:\n"
+            + "`/admin guest on|off`\n"
+            + "`/admin cap 500` (۰ = بی‌سقف)\n"
+            + "`/admin userlimit 20` (۰ = بی‌سقف)"
+        )
+        await _tg().send_message(chat_id, text_out, parse_mode="Markdown", reply_to=reply_to)
+        return
+
     if command == "jobs":
         await _tg().send_message(
             chat_id,
@@ -477,20 +567,11 @@ async def handle_command(payload: dict[str, Any]) -> None:
         return
 
     if command == "voice":
-        valid = {
-            "auto",
-            "fa-dilara",
-            "fa-dilara-slow",
-            "fa-dilara-deep",
-            "fa-farid",
-            "en-aria",
-            "en-guy",
-            "en-jenny",
-        }
+        valid = {"auto", *engines.VOICE_MAP.keys()}
         if arg.lower() not in valid:
             await _tg().send_message(
                 chat_id,
-                "فرمت: /voice auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid",
+                "فرمت: /voice " + "|".join(sorted(valid)),
                 reply_to=reply_to,
             )
             return

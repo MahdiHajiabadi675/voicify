@@ -155,6 +155,14 @@ export async function reportJob(
       )
       .bind(body.chat_id, day)
       .run();
+    // شمارنده‌ی کل سرویس (برای سقف GLOBAL_DAILY_CAP)
+    await db
+      .prepare(
+        `INSERT INTO usage_daily (chat_id, day, count) VALUES (-1, ?, 1)
+         ON CONFLICT(chat_id, day) DO UPDATE SET count = count + 1`
+      )
+      .bind(day)
+      .run();
   }
 }
 

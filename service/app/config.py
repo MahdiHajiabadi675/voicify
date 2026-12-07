@@ -76,6 +76,10 @@ class Config:
     # آیا کاربران عادی هم بتوانند در پیام خصوصی متن بفرستند و صدا بگیرند؟
     # 0 = خیر (فقط مالک) — جلوگیری از مصرف بی‌جهت Actions
     guest_tts: bool = True
+    # سقف روزانهٔ هر کاربر در پیام خصوصی (۰ = نامحدود)
+    user_daily_limit: int = 0
+    # سقف روزانهٔ کل سرویس روی همه‌ی کاربران/کانال‌ها (۰ = نامحدود)
+    global_daily_cap: int = 0
 
     # صف داخلی سرویس
     queue_size: int = 200
@@ -127,6 +131,8 @@ _config = Config(
     video_style=(os.getenv("VIDEO_STYLE", "karaoke").strip().lower() or "karaoke"),
     admin_ids=_ids(os.getenv("ADMIN_IDS", "")),
     guest_tts=_bool(os.getenv("GUEST_TTS"), True),
+    user_daily_limit=int(os.getenv("USER_DAILY_LIMIT", "0") or 0),
+    global_daily_cap=int(os.getenv("GLOBAL_DAILY_CAP", "0") or 0),
     queue_size=int(os.getenv("QUEUE_SIZE", "200")),
 )
 

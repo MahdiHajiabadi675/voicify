@@ -167,6 +167,75 @@ export default {
           return json({ ok: true });
         }
 
+        // تنظیمات زنده (مثلاً سقف‌ها و پیام خصوصی از پنل /admin)
+        const kvm = url.pathname.match(/^\/api\/kv\/([\w-]{1,64})$/);
+        if (kvm) {
+          const key = kvm[1];
+          if (request.method === "GET") {
+            const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?")
+              .bind(key)
+              .first<{ v: string }>();
+            return json({ value: row ? JSON.parse(row.v) : null });
+          }
+          if (request.method === "PUT" || request.method === "POST") {
+            const body = (await request.json()) as { value: unknown };
+            const v = JSON.stringify(body.value ?? null);
+            await env.DB.prepare(
+              `INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`
+            )
+              .bind(key, v)
+              .run();
+            return json({ ok: true, value: body.value ?? null });
+          }
+        }
+
+        // مصرف امروز یک کلید (chat_id کاربر/کانال، یا -1 برای کل سرویس)
+        const um = url.pathname.match(/^\/api\/usage\/(-?\d+)$/);
+        if (um && request.method === "GET") {
+          const day = new Date().toISOString().slice(0, 10);
+          const row = await env.DB.prepare(
+            "SELECT count FROM usage_daily WHERE chat_id = ? AND day = ?"
+          )
+            .bind(Number(um[1]), day)
+            .first<{ count: number }>();
+          return json({ count: row?.count ?? 0 });
+        }
+
+        // آمار: مجموع، روزانه، و آخرین تبدیل‌ها (-1 یا 0 = کل سرویس)
+        if (url.pathname === "/api/stats" && request.method === "GET") {
+          const chat = Number(url.searchParams.get("chat") ?? "0");
+          const days = Math.min(90, Math.max(1, Number(url.searchParams.get("days") ?? "14")));
+          const where = chat > 0 ? "WHERE chat_id = ?" : "";
+          const bind = chat > 0 ? [chat] : [];
+          const totals = await env.DB.prepare(
+            `SELECT COUNT(*) AS total,
+                    COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
+             FROM jobs ${where}`
+          )
+            .bind(...bind)
+            .first();
+          const daily = await env.DB.prepare(
+            `SELECT day, count FROM usage_daily ${chat > 0 ? "WHERE chat_id = ?" : "WHERE chat_id = -1"}
+             ORDER BY day DESC LIMIT ?`
+          )
+            .bind(...(chat > 0 ? [chat, days] : [days]))
+            .all();
+          const recent = await env.DB.prepare(
+            `SELECT status, mode, engine, chars, seconds, error, message_id, created_at, finished_at
+             FROM jobs ${where} ORDER BY created_at DESC LIMIT 12`
+          )
+            .bind(...bind)
+            .all();
+          return json({
+            ok: true,
+            chat,
+            totals,
+            daily: daily.results ?? [],
+            recent: recent.results ?? [],
+          });
+        }
+
         const m = url.pathname.match(/^\/api\/channels\/(-?\d+)$/);
         if (m) {
           const chatId = Number(m[1]);

@@ -22,6 +22,7 @@ from typing import Awaitable, Callable
 
 from ..config import CFG
 from .edge import (
+    VOICE_MAP,
     resolve_tune,
     resolve_voice,
     synthesize_edge,

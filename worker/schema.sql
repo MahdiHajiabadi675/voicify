@@ -51,3 +51,9 @@ CREATE TABLE IF NOT EXISTS usage_daily (
   count   INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (chat_id, day)
 );
+
+-- تنظیمات زنده‌ی سرویس (سقف‌ها، پیام خصوصی) — از پنل /admin تغییر می‌کند
+CREATE TABLE IF NOT EXISTS kv (
+  k TEXT PRIMARY KEY,
+  v TEXT NOT NULL
+);
