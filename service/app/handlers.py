@@ -36,7 +36,7 @@ HELP_TEXT = (
     "دستورات:\n"
     "/settings — پنل تنظیمات با دکمه‌های شیشه‌ای\n"
     "/mode voice|video|both — نوع خروجی\n"
-    "/voice auto|fa-dilara|fa-farid|en-aria|en-guy — انتخاب صدا\n"
+    "/voice auto|fa-dilara|fa-farid — انتخاب صدا (دیلرا، شمرده، صمیمی)\n"
     "/summarize on|off — خلاصه‌سازی متن‌های بلند\n"
     "/music on|off — موسیقی پس‌زمینه\n"
     "/limit 0 — سقف روزانه (0 = نامحدود)\n"
@@ -452,10 +452,21 @@ async def handle_command(payload: dict[str, Any]) -> None:
         return
 
     if command == "voice":
-        valid = {"auto", "fa-dilara", "fa-farid", "en-aria", "en-guy", "en-jenny"}
+        valid = {
+            "auto",
+            "fa-dilara",
+            "fa-dilara-slow",
+            "fa-dilara-deep",
+            "fa-farid",
+            "en-aria",
+            "en-guy",
+            "en-jenny",
+        }
         if arg.lower() not in valid:
             await _tg().send_message(
-                chat_id, "فرمت: /voice auto|fa-dilara|fa-farid|en-aria|en-guy", reply_to=reply_to
+                chat_id,
+                "فرمت: /voice auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid",
+                reply_to=reply_to,
             )
             return
         await store.put_settings(_settings_target(chat), {"voice_id": arg.lower()}, meta=_meta(chat, payload))

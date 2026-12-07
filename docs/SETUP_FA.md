@@ -140,9 +140,9 @@ curl "https://api.telegram.org/bot<TOKEN>/setWebhook" \
 | `unauthorized` | `TELEGRAM_WEBHOOK_SECRET` در Worker با `--secret` یکی نیست |
 | `service responded 502` | `SERVICE_URL` در wrangler.toml اشتباه است یا سرویس خواب است |
 | پست عکس بدون کپشن | طبیعی است — متنی برای خواندن نیست |
-| کیفیت صدای فارسی بد است | `/voice fa-dilara` را امتحان کنید؛ edge-tts را چک کنید: `curl .../health` → `"edge": true` |
+| کیفیت صدای فارسی بد است | یکی از سه حالت دیلرا را امتحان کنید: `/voice fa-dilara` · `/voice fa-dilara-slow` · `/voice fa-dilara-deep` — یا متغیر `EDGE_RATE` (مثل `-15%`) را در Actions عوض کنید |
 | خطای ffmpeg | `apt install ffmpeg` / `winget install ffmpeg` |
-| ویدیو بدون متن فارسی | فونت را در `assets/fonts/Vazirmatn-Bold.ttf` بگذارید |
+| ویدیو بدون متن فارسی / حروف پراکنده | در لاگ Actions چهار خط `[preflight]` را ببینید (شکل‌دهی + فونت). فونت با `python scripts/get_font.py` ساخته می‌شود |
 
 ### لاگ‌ها
 ```bash

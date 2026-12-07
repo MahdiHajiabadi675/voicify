@@ -40,6 +40,34 @@ from app.tg import Telegram  # noqa: E402
 ALLOWED_UPDATES = ["channel_post", "edited_channel_post", "message", "callback_query"]
 
 
+def _preflight() -> None:
+    """لاگِ محیط — برای پیدا کردن علت متنِ نادرستِ ویدیو در لاگ Actions.
+
+    اگر متن ویدیو فارسیِ «پراکنده» بود، این چهار خط را در لاگ چک کنید.
+    """
+    import shutil
+
+    from app import media
+
+    print(f"[preflight] python={sys.version.split()[0]} cwd={os.getcwd()}")
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+
+        sample = get_display(arabic_reshaper.reshape("سلام دنیا"))
+        ok = sample != "سلام دنیا"
+        print(f"[preflight] شکل‌دهی حروف فارسی: {'✅' if ok else '⚠ تغییری نداد'}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[preflight] ❌ شکل‌دهی حروف فارسی در دسترس نیست: {exc}")
+    for cand in media._font_candidates():
+        if Path(cand).exists():
+            print(f"[preflight] فونت فارسی: ✅ {cand}")
+            break
+    else:
+        print("[preflight] ❌ فونت فارسی پیدا نشد — متن ویدیو مربع می‌شود")
+    print(f"[preflight] ffmpeg={shutil.which('ffmpeg')} ffprobe={shutil.which('ffprobe')}")
+
+
 def _event() -> dict:
     path = os.getenv("GITHUB_EVENT_PATH", "")
     if not path or not Path(path).exists():
@@ -140,6 +168,7 @@ async def run_keepalive() -> int:
 
 async def main() -> int:
     ensure_dirs()
+    _preflight()
     mode = os.getenv("VOICIFY_MODE", "").strip().lower()
     event_name = os.getenv("GITHUB_EVENT_NAME", "")
 

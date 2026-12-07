@@ -7,7 +7,7 @@ CREATE TABLE IF NOT EXISTS channels (
   username     TEXT,                         -- @username (ممکن نباشد)
   title        TEXT,                         -- عنوان کانال
   mode         TEXT    NOT NULL DEFAULT 'voice',   -- voice | video | both
-  voice_id     TEXT    NOT NULL DEFAULT 'auto',    -- auto | fa-dilara | fa-farid | en-aria | en-guy
+  voice_id     TEXT    NOT NULL DEFAULT 'auto',    -- auto | fa-dilara | fa-dilara-slow | fa-dilara-deep | fa-farid | en-aria | en-guy
   summarize    INTEGER NOT NULL DEFAULT 0,   -- 0/1 خلاصه‌سازی متن بلند
   music        INTEGER NOT NULL DEFAULT 0,    -- 0/1 موسیقی پس‌زمینه
   edit_updates INTEGER NOT NULL DEFAULT 1,    -- 0/1 بازتولید صدا هنگام ادیت پست

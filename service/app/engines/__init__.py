@@ -2,8 +2,12 @@
 
 ترتیب تلاش:
    1) edge-tts  → صدای نورال مایکروسافت (کیفیت عالی، فارسی و انگلیسی)
-   2) gTTS      → پشتیبان گوگل (ساده ولی قابل اتکا)
+   2) gTTS      → پشتیبان گوگل (فقط انگلیسی/عربی — فارسی ندارد)
    3) Piper     → موتور محلی/آفلاین (اگر نصب شده باشد)
+
+⚠️ برای فارسی فقط edge-tts کار می‌کند: gTTS از `fa` پشتیبانی نمی‌کند
+(گویش `translate_tws` گوگل حذف شده). پس اگر edge-tts قطع شود، هیچ
+جایگزینِ فارسی وجود ندارد — لاگ دقیقاً همین را می‌گوید.
 
 هر موتوری که در دسترس نباشد رد می‌شود و موتور بعدی امتحان می‌گردد،
 تا پست هرگز بدون صدا نماند.
@@ -17,7 +21,12 @@ from pathlib import Path
 from typing import Awaitable, Callable
 
 from ..config import CFG
-from .edge import resolve_voice, synthesize_edge, synthesize_edge_timed
+from .edge import (
+    resolve_tune,
+    resolve_voice,
+    synthesize_edge,
+    synthesize_edge_timed,
+)
 from .gtts_engine import synthesize_gtts
 from .piper import piper_available, synthesize_piper
 
@@ -46,6 +55,13 @@ def _engines() -> list[Engine]:
     ]
 
 
+async def _call(fn, name: str, text: str, voice: str, lang: str, out: Path, tune: dict):
+    """فقط موتور edge لحنِ (سرعت/زیر و بمی) مخصوصِ صدای انتخابی را می‌گیرد."""
+    if name == "edge":
+        return await fn(text, voice, lang, out, tune=tune)
+    return await fn(text, voice, lang, out)
+
+
 async def synthesize(text: str, voice_id: str, lang: str, workdir: Path) -> Synthesis:
     """تولید فایل صوتی از متن با زنجیره پشتیبان موتورها."""
     text = (text or "").strip()
@@ -54,6 +70,7 @@ async def synthesize(text: str, voice_id: str, lang: str, workdir: Path) -> Synt
 
     workdir.mkdir(parents=True, exist_ok=True)
     voice = resolve_voice(voice_id, lang)
+    tune = resolve_tune(voice_id)
     errors: list[str] = []
 
     for name, enabled, fn in _engines():
@@ -61,7 +78,7 @@ async def synthesize(text: str, voice_id: str, lang: str, workdir: Path) -> Synt
             continue
         out = workdir / f"tts_{name}.mp3" if name != "piper" else workdir / f"tts_{name}.wav"
         try:
-            path = await fn(text, voice, lang, out)
+            path = await _call(fn, name, text, voice, lang, out, tune)
             if not path.exists() or path.stat().st_size < 512:
                 raise RuntimeError("فایل صوتی خالی تولید شد")
             return Synthesis(path=path, engine=name, voice=voice)
@@ -85,10 +102,11 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
 
     workdir.mkdir(parents=True, exist_ok=True)
     voice = resolve_voice(voice_id, lang)
+    tune = resolve_tune(voice_id)
 
     out = workdir / "tts_timed.mp3"
     try:
-        path, words = await synthesize_edge_timed(text, voice, lang, out)
+        path, words = await synthesize_edge_timed(text, voice, lang, out, tune=tune)
         if path.exists() and path.stat().st_size >= 512:
             return Synthesis(path=path, engine="edge", voice=voice, words=words or None)
         out.unlink(missing_ok=True)
@@ -106,4 +124,6 @@ def health() -> dict[str, object]:
         "gtts": CFG.gtts_enabled,
         "piper": piper_available(),
         "ffmpeg": shutil.which("ffmpeg") is not None,
+        # gTTS فارسی ندارد → فقط وقتی مفید است که انگلیسی بخواند
+        "gtts_fa": False,
     }

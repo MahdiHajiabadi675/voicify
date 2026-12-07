@@ -117,7 +117,9 @@ python scripts/set_webhook.py --url https://xxxx.trycloudflare.com/telegram/webh
                         │ D1: تنظیمات                          └─ صدا + ویدیو → کانال
 ```
 
-> ⚙️ پیش‌فرض صدای فارسی: **فرید با سرعت -۶٪** (قابل تغییر با `/voice` یا متغیر `EDGE_RATE`)
+> ⚙️ صدای فارسی فقط با **edge-tts** ممکن است (gTTS فارسی ندارد)؛ سه حالت دیلرا
+> **عادی / شمرده / صمیمی** با `/voice` عوض کنید. سرعت و زیرِ بمیِ سراسری با
+> متغیرهای `EDGE_RATE` و `EDGE_PITCH` قابل تغییر است.
 
 ---
 
@@ -156,7 +158,7 @@ voicify/
 |---|---|
 | `/settings` | پنل تنظیمات با دکمه‌های شیشه‌ای |
 | `/mode voice` \| `video` \| `both` | نوع خروجی |
-| `/voice fa-dilara` \| `fa-farid` \| `en-aria` \| `auto` | انتخاب صدا |
+| `/voice fa-dilara` \| `fa-dilara-slow` \| `fa-dilara-deep` \| `fa-farid` \| `auto` | انتخاب صدا |
 | `/summarize on` | خلاصه‌سازی متن‌های بلند |
 | `/music on` | موسیقی پس‌زمینه |
 | `/limit 30` | سقف روزانه تبدیل (۰ = نامحدود) |

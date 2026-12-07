@@ -85,7 +85,8 @@ def main() -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--text", default="")
     p.add_argument("--file", default="")
-    p.add_argument("--voice", default="auto", help="auto|fa-farid|fa-dilara|en-aria|en-guy")
+    p.add_argument("--voice", default="auto",
+                   help="auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid|en-aria|en-guy")
     p.add_argument("--out", default="./demo")
     p.add_argument("--both", action="store_true", help="ویدیو هم بساز")
     p.add_argument("--music", action="store_true", help="موسیقی پس‌زمینه")

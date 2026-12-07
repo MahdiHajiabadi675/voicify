@@ -22,7 +22,7 @@
  */
 
 // پیش‌فرض تنظیمات هر کانال (باید با service/app/store.py هماهنگ بماند)
-const VERSION = "2026-12-07.2";
+const VERSION = "2026-12-07.3";
 
 const DEFAULTS = {
   mode: "voice",
@@ -349,6 +349,8 @@ const MODES = { voice: "🔊 صوت", video: "🎬 ویدیو", both: "🔀 هر
 const VOICES = [
   ["auto", "🤖 خودکار (تشخیص زبان)"],
   ["fa-dilara", "فارسی — دیلرا (مونث)"],
+  ["fa-dilara-slow", "فارسی — دیلرا (شمرده)"],
+  ["fa-dilara-deep", "فارسی — دیلرا (صمیمی)"],
   ["fa-farid", "فارسی — فرید (مذکر)"],
   ["en-aria", "English — Aria"],
   ["en-guy", "English — Guy"],
@@ -371,7 +373,7 @@ const MANAGE_CMDS = [
   ["/stats", "آمار روزانه"],
   ["/status", "وضعیت و تنظیمات فعلی"],
   ["/mode voice|video|both", "نوع خروجی"],
-  ["/voice auto|fa-farid", "انتخاب صدا"],
+  ["/voice auto|fa-farid|fa-dilara", "انتخاب صدا (دیلرا، شمرده، صمیمی)"],
   ["/summarize on|off", "خلاصه‌سازی متن‌های بلند"],
   ["/music on|off", "موسیقی پس‌زمینه"],
   ["/limit 0", "سقف روزانه (0 = نامحدود)"],
@@ -631,7 +633,7 @@ function kbVoice(s) {
       text: (s.voice_id === key ? "▶️ " : "") + label,
       callback_data: `cfg:voice:${key}`,
     });
-    if (row.length === 1) {
+    if (row.length === 2) {
       rows.push(row);
       row = [];
     }
@@ -1140,7 +1142,7 @@ async function handleCommand(env, ctx) {
   if (name === "voice") {
     const key = String(arg).toLowerCase();
     if (!VOICES.some((v) => v[0] === key)) {
-      await send(env, chat, "فرمت: /voice auto|fa-dilara|fa-farid|en-aria|en-guy");
+      await send(env, chat, "فرمت: /voice auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid");
       return { ok: true, handled: "voice_bad" };
     }
     await saveSettings(env, chat, { voice_id: key }, meta);

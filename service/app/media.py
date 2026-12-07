@@ -194,17 +194,39 @@ def _is_rtl(text: str) -> bool:
     return any("\u0600" <= ch <= "\u06ff" or "\u0750" <= ch <= "\u077f" for ch in text)
 
 
+_SHAPE_STATE: dict[str, object] = {"reported": False}
+_VIDEO_LOGGED: dict[str, object] = {"done": False}
+
+
 @lru_cache(maxsize=4096)
-def _shape(text: str, lang: str) -> str:
-    """شکل‌دهی متن فارسی/عربی برای رندر درست روی تصویر (کش‌شده برای سرعت فریم‌ها)."""
-    if lang != "fa":
+def _shape(text: str, lang: str = "fa") -> str:
+    """شکل‌دهی متن فارسی/عربی برای رندر درست روی تصویر (کش‌شده برای سرعت فریم‌ها).
+
+    ⚠️ تشخیص از روی «خودِ متن» انجام می‌شود، نه برچسب `lang`.
+    قبلاً `lang != "fa"` یعنی «شکل‌دهی نکن»؛ اگر زبانِ پست اشتباه
+    تشخیص داده می‌شد (مثلاً پست فارسی با چند کلمه لاتین)، حروف فارسی
+    «پراکنده و نچسبیده» رندر می‌شدند. حالا هر خطی که حرف راست‌به‌چپ
+    داشته باشد شکل‌دهی می‌شود، هر `lang`‌ای که باشد.
+    """
+    if not _is_rtl(text):
         return text
     try:
         import arabic_reshaper
         from bidi.algorithm import get_display
 
-        return get_display(arabic_reshaper.reshape(text))
-    except Exception:  # noqa: BLE001
+        out = get_display(arabic_reshaper.reshape(text))
+        if not _SHAPE_STATE["reported"]:
+            _SHAPE_STATE["reported"] = True
+            print("[media] شکل‌دهی حروف فارسی: ✅ فعال (arabic-reshaper + bidi)")
+        return out
+    except Exception as exc:  # noqa: BLE001
+        if not _SHAPE_STATE["reported"]:
+            _SHAPE_STATE["reported"] = True
+            print(
+                f"[media] ⚠ شکل‌دهی حروف فارسی در دسترس نیست ({exc}) — "
+                "متن ویدیو پراکنده دیده می‌شود. رشتهٔ نصب: "
+                "pip install -r service/requirements.txt"
+            )
         return text
 
 
@@ -284,6 +306,7 @@ class Layout:
     raw_lines: list[str]     # خطوط خام (برای زمان‌بندی متحرک)
     lines: list[str]         # شکل‌دهی‌شده (برای رندر)
     line_h: int
+    rtl: bool = True         # چیدمان راست‌به‌چپ؟ (از روی خودِ متن، نه برچسب زبان)
 
 
 def prepare_layout(text: str, lang: str = "fa", title: str | None = None) -> Layout:
@@ -309,6 +332,16 @@ def prepare_layout(text: str, lang: str = "fa", title: str | None = None) -> Lay
     if truncated and raw_lines:
         raw_lines[-1] = raw_lines[-1].rstrip(" ،؛") + " …"
 
+    # چیدمان از روی خودِ متن: پست فارسیِ تشخیص‌خطا رفته باید هم راست‌به‌چپ
+    # چیده شود و هم حروف‌هایش بچسبد.
+    rtl = bool(lang == "fa" or _is_rtl(text) or _is_rtl(title or ""))
+    if not _VIDEO_LOGGED["done"]:
+        _VIDEO_LOGGED["done"] = True
+        print(
+            f"[video] lang={lang} rtl={rtl} خطوط={len(raw_lines)} "
+            f"فونت={_FONT_SOURCE or '—'}"
+        )
+
     return Layout(
         w=w,
         h=h,
@@ -321,6 +354,7 @@ def prepare_layout(text: str, lang: str = "fa", title: str | None = None) -> Lay
         raw_lines=raw_lines,
         lines=[_shape(ln, lang) for ln in raw_lines],
         line_h=line_h,
+        rtl=rtl,
     )
 
 
@@ -362,7 +396,7 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
         if active is not None and i > active:
             break  # خط بعدی هنوز خوانده نشده → ظهور تدریجی
         lw = draw.textlength(line, font=layout.font)
-        x = w - layout.margin - lw if layout.lang == "fa" else layout.margin
+        x = w - layout.margin - lw if layout.rtl else layout.margin
         if active is not None and i == active:
             fill = (255, 214, 120)      # خط در حال خواندن
             pad = 14

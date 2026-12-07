@@ -16,6 +16,8 @@ MODE_LABELS = {
 VOICE_OPTIONS: list[tuple[str, str]] = [
     ("auto", "🤖 خودکار (تشخیص زبان)"),
     ("fa-dilara", "فارسی — دیلرا (مونث)"),
+    ("fa-dilara-slow", "فارسی — دیلرا (شمرده)"),
+    ("fa-dilara-deep", "فارسی — دیلرا (صمیمی)"),
     ("fa-farid", "فارسی — فرید (مذکر)"),
     ("en-aria", "English — Aria"),
     ("en-guy", "English — Guy"),
@@ -87,7 +89,7 @@ def kb_voice(s: dict[str, Any]) -> dict[str, Any]:
     row: list[dict[str, str]] = []
     for key, label in VOICE_OPTIONS:
         row.append(_btn(("▶️ " if current == key else "") + label, f"cfg:voice:{key}"))
-        if len(row) == 1:
+        if len(row) == 2:
             rows.append(row)
             row = []
     if row:
@@ -120,7 +122,7 @@ _MANAGE_CMDS = [
     ("/stats", "آمار روزانه"),
     ("/status", "وضعیت و تنظیمات فعلی"),
     ("/mode voice|video|both", "نوع خروجی"),
-    ("/voice auto|fa-farid|fa-dilara", "انتخاب صدا"),
+    ("/voice auto|fa-dilara|fa-farid", "انتخاب صدا (دیلرا، شمرده، صمیمی، فرید)"),
     ("/summarize on|off", "خلاصه‌سازی متن‌های بلند"),
     ("/music on|off", "موسیقی پس‌زمینه"),
     ("/limit 0", "سقف روزانه (0 = نامحدود)"),

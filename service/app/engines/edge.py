@@ -14,6 +14,8 @@ VOICE_MAP: dict[str, str] = {
     # فارسی (پیش‌فرض: فرید — انتخاب شما از بین نمونه‌ها)
     "fa-auto": "fa-IR-FaridNeural",
     "fa-dilara": "fa-IR-DilaraNeural",
+    "fa-dilara-slow": "fa-IR-DilaraNeural",
+    "fa-dilara-deep": "fa-IR-DilaraNeural",
     "fa-farid": "fa-IR-FaridNeural",
     # انگلیسی
     "en-auto": "en-US-JennyNeural",
@@ -31,13 +33,30 @@ DEFAULT_BY_LANG: dict[str, str] = {
 # کمی کندتر خواندن، در فارسی طبیعی‌تر و روان‌تر است.
 # می‌توان با متغیر محیطی EDGE_RATE همه را یکجا تغییر داد (مثلاً "-10%").
 VOICE_RATE: dict[str, str] = {
-    "fa-IR-FaridNeural": "-6%",
-    "fa-IR-DilaraNeural": "-6%",
+    "fa-IR-FaridNeural": "-8%",
+    "fa-IR-DilaraNeural": "-10%",
     "en-US-JennyNeural": "-4%",
     "en-US-AriaNeural": "-4%",
     "en-US-GuyNeural": "-4%",
 }
 DEFAULT_RATE = "-6%"
+
+# ── لحنِ هر «گزینهٔ صدا» در پنل (کلید = voice_id انتخابی کاربر) ──
+# صدای دیلرا یکی بیشتر نیست؛ برای اینکه بتوانید نسخه‌ی بهترش را
+# پیدا کنید سه حالت دارد. هرکدام را انتخاب کنید و یک پست آزمایشی بفرستید.
+VOICE_TUNE: dict[str, dict[str, str]] = {
+    # کمی کندتر از حالت پیش‌فرض → کلمات کامل‌تر و طبیعی‌تر شنیده می‌شوند
+    "fa-dilara": {"rate": "-10%"},
+    # شمرده و آرام — برای متن‌های خبری/آموزشی
+    "fa-dilara-slow": {"rate": "-18%"},
+    # کمی بم‌تر → صمیمی‌تر و کمتر «رباتیک»
+    "fa-dilara-deep": {"rate": "-10%", "pitch": "-6Hz"},
+}
+
+
+def resolve_tune(voice_id: str) -> dict[str, str]:
+    """لحنِ (سرعت/زیر و بمی) مخصوص گزینهٔ صدای انتخاب‌شده."""
+    return dict(VOICE_TUNE.get((voice_id or "").strip().lower(), {}))
 
 
 def resolve_voice(voice_id: str, lang: str) -> str:
@@ -52,11 +71,25 @@ def resolve_voice(voice_id: str, lang: str) -> str:
     return DEFAULT_BY_LANG.get(lang, DEFAULT_BY_LANG["en"])
 
 
-async def _stream_edge(text: str, voice: str, lang: str, out: Path) -> tuple[Path, list[dict]]:
+async def _stream_edge(
+    text: str,
+    voice: str,
+    lang: str,
+    out: Path,
+    tune: dict[str, str] | None = None,
+) -> tuple[Path, list[dict]]:
     """سنتز با edge-tts و برگرداندن مرزهای کلمه‌ای (برای ویدیوی متحرک)."""
     voice = voice or DEFAULT_BY_LANG.get(lang, DEFAULT_BY_LANG["en"])
-    rate = CFG.edge_rate or VOICE_RATE.get(voice, DEFAULT_RATE)
-    pitch = CFG.edge_pitch
+    t = tune or {}
+    # اولویت: متغیر محیطی سراسری ← لحنِ گزینهٔ صدا ← پیش‌فرضِ خودِ صدا
+    rate = CFG.edge_rate or t.get("rate") or VOICE_RATE.get(voice, DEFAULT_RATE)
+    default_pitch = "+0Hz"
+    pitch = (
+        (CFG.edge_pitch if CFG.edge_pitch and CFG.edge_pitch != default_pitch else "")
+        or t.get("pitch")
+        or default_pitch
+    )
+    print(f"[tts] voice={voice} rate={rate} pitch={pitch}")
     communicate = edge_tts.Communicate(text, voice, rate=rate, pitch=pitch, boundary="WordBoundary")
 
     words: list[dict] = []
@@ -75,13 +108,19 @@ async def _stream_edge(text: str, voice: str, lang: str, out: Path) -> tuple[Pat
     return out, words
 
 
-async def synthesize_edge(text: str, voice: str, lang: str, out: Path) -> Path:
-    path, _ = await _stream_edge(text, voice, lang, out)
+async def synthesize_edge(
+    text: str, voice: str, lang: str, out: Path, tune: dict[str, str] | None = None
+) -> Path:
+    path, _ = await _stream_edge(text, voice, lang, out, tune=tune)
     return path
 
 
 async def synthesize_edge_timed(
-    text: str, voice: str, lang: str, out: Path
+    text: str,
+    voice: str,
+    lang: str,
+    out: Path,
+    tune: dict[str, str] | None = None,
 ) -> tuple[Path, list[dict]]:
     """همان synthesize_edge ولی زمان شروع/پایان هر کلمه را هم برمی‌گرداند."""
-    return await _stream_edge(text, voice, lang, out)
+    return await _stream_edge(text, voice, lang, out, tune=tune)

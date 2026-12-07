@@ -23,6 +23,9 @@ ARABIC_TO_PERSIAN = str.maketrans({"ي": "ی", "ى": "ی", "ك": "ک", "ة": "ه
 
 FA_CHARS_RE = re.compile(r"[\u0600-\u06FF]")
 EN_CHARS_RE = re.compile(r"[A-Za-z]")
+# حروفی که فقط در فارسی به‌کار می‌روند (در عربی استاندارد نیستند):
+# پ چ ژ گ ی ک  +  ارقام فارسی ۰-۹
+FA_ONLY_RE = re.compile(r"[\u067E\u0686\u0698\u06AF\u06CC\u06A9\u06F0-\u06F9]")
 
 
 @dataclass
@@ -41,11 +44,27 @@ def looks_like_command(text: str) -> bool:
 
 
 def detect_lang(text: str, default: str = "fa") -> str:
-    """تشخیص زبان با نسبت کاراکترهای عربی/لاتین."""
+    """تشخیص زبان با نسبت کاراکترهای عربی/لاتین.
+
+    قاعدهٔ تصمیم:
+      • هیچ حرفی از هیچ دسته نیست → پیش‌فرض
+      • فقط یکی از دو دسته هست → همان
+      • حروف اختصاصی فارسی (پ/چ/ژ/گ/ی/ک یا ارقام ۰۹) با تعداد منطقی
+        → قطعاً فارسی است، هرچقدر هم لاتین داشته باشد
+        (پست‌های فنیِ فارسی معمولاً نام محصولات لاتین دارند؛ این قاعده
+        جلوی تشخیص اشتباه «انگلیسی» را می‌گیرد)
+      • در غیر این صورت همان نسبت قبلی
+    """
     fa = len(FA_CHARS_RE.findall(text))
     en = len(EN_CHARS_RE.findall(text))
     if fa == 0 and en == 0:
         return default
+    if fa == 0:
+        return "en"
+    if en == 0:
+        return "fa"
+    if len(FA_ONLY_RE.findall(text)) >= 4 and fa >= 8:
+        return "fa"
     if fa >= en * 0.35:
         return "fa"
     return "en"
@@ -79,7 +98,8 @@ def clean(text: str, strip_links: bool = True) -> str:
 def prepare(text: str, voice_id: str = "auto", strip_links: bool = True) -> Prepared:
     """پاک‌سازی + تشخیص زبان + نرمال‌سازی برای گفتار طبیعی."""
     body = clean(text, strip_links=strip_links)
-    if voice_id == "fa-dilara" or voice_id == "fa-farid":
+    if str(voice_id).startswith("fa-"):
+        # هر صدای فارسی (دیلرا/فرید/گوگل/…) یعنی خروجی فارسی است
         lang = "fa"
     elif voice_id.startswith("en-"):
         lang = "en"

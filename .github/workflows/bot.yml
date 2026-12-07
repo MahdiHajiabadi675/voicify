@@ -77,6 +77,7 @@ jobs:
           TELEGRAM_WEBHOOK_SECRET: ${{ secrets.TELEGRAM_WEBHOOK_SECRET }}
           VIDEO_STYLE: ${{ vars.VIDEO_STYLE || 'karaoke' }}
           EDGE_RATE: ${{ vars.EDGE_RATE }}
+          EDGE_PITCH: ${{ vars.EDGE_PITCH }}
           # سقف طول هر قطعه (نویسه). صدا بلندتر است چون یک فایل صوتی
           # سبک است؛ ویدیو رندر سنگینی دارد و کوتاه نگه داشته می‌شود.
           MAX_CHARS: ${{ vars.MAX_CHARS || '1400' }}

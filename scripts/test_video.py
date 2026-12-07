@@ -82,6 +82,75 @@ async def main() -> None:
     ensure_dirs()
     text = "این یک جمله آزمایشی است برای بررسی مسیر ویدیو. " * 4  # ~۲۲۰ نویسه
 
+    print("0) شکل‌دهی متن فارسی (باگ «حروف پراکنده»)")
+    from app import engines, textprep  # noqa: F811
+
+    fa = "این یک متن آزمایشی فارسی است"
+    shaped = media._shape(fa, "en")
+    check(
+        "فارسی حتی با lang=en شکل‌دهی می‌شود (حروف می‌چسبند)",
+        shaped != fa and media._shape(fa, "fa") == shaped,
+        repr(shaped),
+    )
+    check(
+        "متن لاتین دست نمی‌خورد",
+        media._shape("hello world", "fa") == "hello world",
+        media._shape("hello world", "fa"),
+    )
+    lay = media.prepare_layout(fa, "en", title="کانال آزمایشی")
+    check("چیدمان راست‌به‌چپ می‌ماند حتی با lang=en", lay.rtl is True, lay.rtl)
+    check(
+        "خطوط رندرشده با خط خام فرق دارند (شکل‌دهی شده)",
+        bool(lay.lines) and lay.lines[0] != lay.raw_lines[0],
+        (lay.lines[:1], lay.raw_lines[:1]),
+    )
+    mixed = (
+        "آپدیت جدید واتساپ: WhatsApp Messenger v2.24 released today "
+        "با رفع باگ و حالت تاریک"
+    )
+    check(
+        "تشخیص زبانِ پست فارسیِ لاتین‌دار → fa",
+        textprep.detect_lang(mixed) == "fa",
+        textprep.detect_lang(mixed),
+    )
+    check(
+        "پست کاملاً انگلیسی → en",
+        textprep.detect_lang("The new iPhone 17 Pro comes with a faster A19 chip") == "en",
+        textprep.detect_lang("The new iPhone 17 Pro comes with a faster A19 chip"),
+    )
+    check(
+        "resolve_tune دیلرا سرعت دارد",
+        engines.resolve_tune("fa-dilara").get("rate") == "-10%",
+        engines.resolve_tune("fa-dilara"),
+    )
+    def _pct(v: str) -> int:
+        return abs(int(str(v).replace("%", "").replace("-", "").replace("+", "") or 0))
+
+    check(
+        "دیلرا-شمرده کندتر از دیلرا است",
+        _pct(engines.resolve_tune("fa-dilara-slow").get("rate", "0%"))
+        > _pct(engines.resolve_tune("fa-dilara").get("rate", "0%")),
+        (engines.resolve_tune("fa-dilara-slow"), engines.resolve_tune("fa-dilara")),
+    )
+    check(
+        "دیلرا-صمیمی زیر و بمی دارد",
+        engines.resolve_tune("fa-dilara-deep").get("pitch") == "-6Hz",
+        engines.resolve_tune("fa-dilara-deep"),
+    )
+    check(
+        "صدای ناشناخته لحن پیش‌فرض می‌گیرد",
+        engines.resolve_tune("auto") == {},
+        engines.resolve_tune("auto"),
+    )
+    check(
+        "هر سه گزینهٔ فارسی به edge وصل‌اند",
+        all(
+            engines.resolve_voice(k, "fa") == "fa-IR-DilaraNeural"
+            for k in ("fa-dilara", "fa-dilara-slow", "fa-dilara-deep")
+        ),
+        [engines.resolve_voice(k, "fa") for k in ("fa-dilara", "fa-dilara-slow", "fa-dilara-deep")],
+    )
+
     print("1) حالت video")
     sent = await run_post("video", text)
     kinds = [k for k, _ in sent]
