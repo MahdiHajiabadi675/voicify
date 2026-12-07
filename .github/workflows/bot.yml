@@ -84,5 +84,8 @@ jobs:
           VOICE_MAX_CHARS: ${{ vars.VOICE_MAX_CHARS || '4000' }}
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
           GUEST_TTS: ${{ vars.GUEST_TTS || '1' }}
+          # سهمیه‌ی روزانه: هر کاربر در پیام خصوصی · کل سرویس (۰ = نامحدود)
+          USER_DAILY_LIMIT: ${{ vars.USER_DAILY_LIMIT || '0' }}
+          GLOBAL_DAILY_CAP: ${{ vars.GLOBAL_DAILY_CAP || '0' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/gh_run.py
