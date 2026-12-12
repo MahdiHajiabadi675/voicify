@@ -70,7 +70,25 @@ jobs:
       - name: Dependencies
         run: pip install --upgrade pip && pip install -r service/requirements.txt
 
+      - name: Piper (صدای آفلاین امیر — اختیاری)
+        # اختیاری است: اگر نصب نشود، ربات با edge-tts ادامه می‌دهد
+        continue-on-error: true
+        run: |
+          set -e
+          PIPER_VER=2023.11.14-2
+          curl -fsSL -o /tmp/piper.tgz "https://github.com/rhasspy/piper/releases/download/${PIPER_VER}/piper_linux_x86_64.tar.gz"
+          tar -xzf /tmp/piper.tgz -C "$HOME"
+          MODELS=/tmp/piper-models
+          mkdir -p "$MODELS"
+          BASE="https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium"
+          curl -fsSL -o "$MODELS/fa_IR-amir-medium.onnx" "$BASE/fa_IR-amir-medium.onnx"
+          curl -fsSL -o "$MODELS/fa_IR-amir-medium.onnx.json" "$BASE/fa_IR-amir-medium.onnx.json"
+          echo "PIPER_BIN=$HOME/piper/piper" >> "$GITHUB_ENV"
+          echo "PIPER_MODEL_DIR=$MODELS" >> "$GITHUB_ENV"
+          "$HOME/piper/piper" --help >/dev/null 2>&1 && echo "Piper آماده است" || echo "⚠️ Piper اجرا نشد"
+
       - name: Run
+        id: run
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           WORKER_API_URL: ${{ secrets.WORKER_API_URL }}
@@ -91,3 +109,17 @@ jobs:
           GLOBAL_DAILY_CAP: ${{ vars.GLOBAL_DAILY_CAP || '0' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: python scripts/gh_run.py
+
+      - name: Notify admins on failure
+        # اگر اجرا خطا بدهد، لینک لاگ را برای مدیران ربات می‌فرستد
+        if: failure()
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+        run: |
+          MSG="⚠️ Voicify: اجرای ربات با خطا متوقف شد.
+          لاگ کامل: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          for id in $(echo "$ADMIN_IDS" | tr ',;' '  '); do
+            curl -s -o /dev/null --form-string "chat_id=$id" --form-string "text=$MSG" \
+              "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" || true
+          done
