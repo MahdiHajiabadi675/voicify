@@ -1,0 +1,2474 @@
+diff --git a/.github/workflows/bot.yml b/.github/workflows/bot.yml
+index 2614362..edc3eff 100644
+--- a/.github/workflows/bot.yml
++++ b/.github/workflows/bot.yml
+@@ -22,6 +22,8 @@ on:
+   schedule:
+     # پشتیبان هر یک ساعت (دقیقه‌ی ۷ تا تأخیرهای زمان‌بندی گیت‌هاب جبران شود)
+     - cron: "7 * * * *"
++    # حالت «خلاصه‌ی پرسش»: هر ۳۰ دقیقه پیام‌های جمع‌شده را بررسی می‌کند
++    - cron: "*/30 * * * *"
+ 
+   workflow_dispatch: {}
+ 
+@@ -84,5 +86,8 @@ jobs:
+           VOICE_MAX_CHARS: ${{ vars.VOICE_MAX_CHARS || '4000' }}
+           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+           GUEST_TTS: ${{ vars.GUEST_TTS || '1' }}
++          # سهمیه‌ی روزانه: هر کاربر در پیام خصوصی · کل سرویس (۰ = نامحدود)
++          USER_DAILY_LIMIT: ${{ vars.USER_DAILY_LIMIT || '0' }}
++          GLOBAL_DAILY_CAP: ${{ vars.GLOBAL_DAILY_CAP || '0' }}
+           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+         run: python scripts/gh_run.py
+diff --git a/README.md b/README.md
+index 5b1ac61..9247ef0 100644
+--- a/README.md
++++ b/README.md
+@@ -177,3 +177,17 @@ voicify/
+ ## 📄 لایسنس
+ 
+ MIT — برای استفاده تجاری آزاد است.
++
++## هشتگ‌های کنترلی هر پست
++
++| هشتگ | اثر |
++|---|---|
++| `#بی‌صدا` | این پست تبدیل نمی‌شود |
++| `#ویدیو` · `#صدا` · `#هردو` | خروجی همین پست |
++| `#فرید` `#فریدشمرده` `#فریدبم` `#دیلرا` `#دیلراشمرده` `#دیلرابم` `#دیلراپرانرژی` | صدای همین پست |
++| `#متن` | فایل متن و زیرنویس SRT هم فرستاده شود |
++| `#بشنو` | متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود؛ صدا فقط با کلیک ساخته می‌شود |
++| `#انگلیسی` | ترجمه‌ی انگلیسی با Gemini (رایگان) و صدای انگلیسی |
++| `#گفتگو` | خطوط «نام: متن» هر کدام صدای جدا می‌گیرند |
++
++هشتگ‌ها قبل از خواندن از متن حذف می‌شوند و فقط روی همان پست اعمال می‌شوند.
+diff --git a/docs/DEPLOY_FA.md b/docs/DEPLOY_FA.md
+index 7d3bc35..8d6383f 100644
+--- a/docs/DEPLOY_FA.md
++++ b/docs/DEPLOY_FA.md
+@@ -73,6 +73,10 @@
+ |---|---|
+ | `VIDEO_STYLE` | `karaoke` (پیش‌فرض) یا `static` |
+ | `GUEST_TTS` | `1` = کاربران عادی هم در پیام خصوصی صدا بگیرند · `0` = فقط تو |
++| `USER_DAILY_LIMIT` | سقف روزانه‌ی **هر کاربر** در پیام خصوصی (پیش‌فرض `0` = نامحدود) |
++| `GLOBAL_DAILY_CAP` | سقف روزانه‌ی **کل سرویس** روی همه‌ی کاربران و کانال‌ها (پیش‌فرض `0` = نامحدود). برای کنترل هزینه/سوءاستفاده پیشنهاد می‌شود یک عدد بگذارید |
++
++> این دو مقدار را با دستور `/admin` در پیام خصوصی هم می‌توانید بی‌درنگ تغییر دهید (بدون ری‌استارت): `/admin userlimit 20` · `/admin cap 500` · `/admin guest off`.
+ | `MAX_CHARS` | سقف طول هر قطعه در حالت **ویدیو** (پیش‌فرض `1400` — رندر سنگین است) |
+ | `VOICE_MAX_CHARS` | سقف طول هر قطعه در حالت **صدا** (پیش‌فرض `4000` — یک ویس می‌تواند بلند باشد) |
+ | `EDGE_RATE` | سرعتِ سراسریِ گفتار — مثل `-15%` (کندتر) یا `+5%` (سریع‌تر). خالی = لحنِ خودِ صدا |
+diff --git a/scripts/gh_run.py b/scripts/gh_run.py
+index 9bfa870..a80571a 100644
+--- a/scripts/gh_run.py
++++ b/scripts/gh_run.py
+@@ -112,6 +112,14 @@ async def run_keepalive() -> int:
+ 
+     ok = True
+ 
++    # ۰) حالت «خلاصه‌ی پرسش»: پست‌های جمع‌شده را بررسی و خلاصه‌ی تازه می‌فرستد
++    try:
++        from app import digest
++
++        await digest.tick()
++    except Exception as exc:  # noqa: BLE001 — خطای خلاصه نباید پشتیبان سلامت را بخواباند
++        print(f"[digest] tick شکست خورد: {type(exc).__name__}: {exc}")
++
+     # ۱) سلامت Worker
+     if CFG.worker_api_url:
+         try:
+diff --git a/scripts/set_webhook.py b/scripts/set_webhook.py
+index 2596e6e..007043e 100644
+--- a/scripts/set_webhook.py
++++ b/scripts/set_webhook.py
+@@ -59,6 +59,7 @@ def main() -> int:
+                 "edited_channel_post",
+                 "message",
+                 "callback_query",
++                "my_chat_member",
+             ],
+             "drop_pending_updates": True,
+             "max_connections": 4,
+diff --git a/scripts/test_digest.py b/scripts/test_digest.py
+new file mode 100644
+index 0000000..f115fdd
+--- /dev/null
++++ b/scripts/test_digest.py
+@@ -0,0 +1,136 @@
++"""تست جریان «خلاصه‌ی پرسش» در حالت محلی (بدون شبکه، با تلگرام و صدای ساختگی).
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_digest.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sqlite3
++import sys
++import tempfile
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++DATA = tempfile.mkdtemp(prefix="voicify-digest-")
++os.environ["DATA_DIR"] = DATA
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import digest, handlers, store  # noqa: E402
++
++FAILS: list[str] = []
++CHAT, OWNER = -1001, 77
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++class FakeTG:
++    def __init__(self) -> None:
++        self.sent: list[tuple[int, str, dict | None]] = []
++        self.edits: list[tuple[str, dict]] = []
++        self.deleted: list[int] = []
++        self.voices: list[int] = []
++
++    async def send_message(self, chat_id, text, reply_markup=None, **kw):
++        self.sent.append((chat_id, text, reply_markup))
++        return {"message_id": 500 + len(self.sent)}
++
++    async def call(self, method, **kw):
++        self.edits.append((method, kw))
++        return {}
++
++    async def answer_callback(self, cb_id, text=None, alert=False):
++        return None
++
++    async def delete_message(self, chat_id, message_id):
++        self.deleted.append(message_id)
++        return True
++
++    async def send_voice(self, chat_id, path, **kw):
++        self.voices.append(kw.get("reply_to") or -1)
++        return {"message_id": 9}
++
++
++tg = FakeTG()
++handlers.TG = tg
++handlers._tg = lambda: tg
++produced: list[int] = []
++
++
++async def fake_send_post_audio(chat_id, reply_to, text, settings, opts):
++    produced.append(int(reply_to))
++
++
++handlers.send_post_audio = fake_send_post_audio
++
++
++def set_owner_and_mode() -> None:
++    store._db()
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    conn.execute("INSERT OR REPLACE INTO channels (chat_id, title, added_by, convert_mode) VALUES (?, 'کانال', ?, 'digest')", (CHAT, OWNER))
++    conn.commit()
++    conn.close()
++
++
++async def main() -> None:
++    set_owner_and_mode()
++
++    print("جمع‌آوری پست‌ها:")
++    for i in range(3):
++        await digest.enqueue(CHAT, 100 + i, f"پست شماره {i}", {})
++    check("سه پست در صف", len(await store.queue_list(CHAT, "waiting")) == 3)
++
++    print("خلاصه‌ی اول:")
++    await digest.tick()
++    check("یک پیام خصوصی به مالک", len(tg.sent) == 1 and tg.sent[0][0] == OWNER, tg.sent)
++    dig = (await store.digest_list("open"))[0]
++    check("خلاصه ثبت شده", dig["owner_id"] == OWNER and len(dig["ids"]) == 3, dig)
++
++    print("انتخاب و تبدیل:")
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{dig['id']}:t:0"})
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{dig['id']}:t:2"})
++    check("دو پست انتخاب شد", len((await store.digest_get(dig["id"]))["selected"]) == 2)
++    await digest.on_callback({"callback_id": "c", "from": {"id": 999}, "data": f"dg:{dig['id']}:ok"})
++    check("غیرمالک نمی‌تواند تأیید کند", produced == [], produced)
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{dig['id']}:ok"})
++    check("دو پست ریپلای‌شده تبدیل شدند", sorted(produced) == [100, 102], produced)
++    check("پست بدون انتخاب رها شد", (await store.queue_list(CHAT, "waiting")) == [])
++    check("خلاصه بسته شد", (await store.digest_get(dig["id"]))["status"] == "done")
++
++    print("انقضا (بی‌پاسخ):")
++    for i in range(2):
++        await digest.enqueue(CHAT, 200 + i, f"جدید {i}", {})
++    # خلاصه‌ی دوم را با زمان قدیمی بسازیم تا از مهلت گذشته باشد
++    await digest.tick()  # فاصله‌ی ۲ ساعت از خلاصه‌ی قبلی هنوز نگذشته → نباید بفرستد
++    check("قبل از فاصله‌ی زمانی خلاصه‌ی جدید نمی‌فرستد", len(tg.sent) == 1, len(tg.sent))
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    old = (datetime.now(timezone.utc) - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
++    conn.execute("UPDATE digests SET created_at = ? WHERE id = ?", (old, dig["id"]))
++    conn.execute("UPDATE pending_posts SET created_at = ? WHERE status = 'waiting'", (old,))
++    conn.commit()
++    conn.close()
++    await digest.tick()
++    check("خلاصه‌ی تازه پس از فاصله فرستاده شد", len(tg.sent) == 2, len(tg.sent))
++    dig2 = (await store.digest_list("open"))[0]
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    conn.execute("UPDATE digests SET created_at = ? WHERE id = ?", (old, dig2["id"]))
++    conn.commit()
++    conn.close()
++    await digest.tick()
++    check("بعد از ۳۰ دقیقه بی‌پاسخ، پیام خلاصه پاک شد", dig2["message_id"] in tg.deleted, tg.deleted)
++    check("بعد از انقضا هیچ تبدیلی انجام نشد", produced == [100, 102], produced)
++    check("پست‌های رها‌شده دیگر منتظر نیستند", (await store.queue_list(CHAT, "waiting")) == [])
++
++    print()
++    if FAILS:
++        print(f"❌ {len(FAILS)} تست ناموفق")
++        sys.exit(1)
++    print("✅ همه‌ی تست‌ها گذشتند")
++
++
++asyncio.run(main())
+diff --git a/scripts/test_features.py b/scripts/test_features.py
+new file mode 100644
+index 0000000..ccedb4c
+--- /dev/null
++++ b/scripts/test_features.py
+@@ -0,0 +1,117 @@
++"""تست‌های مرحله‌های جدید: هشتگ‌های کنترلی، زیرنویس SRT، و مسیر بی‌صدا/لیست سیاه.
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_features.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-feat-")
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import handlers, media, store, subtitles, textprep  # noqa: E402
++
++FAILS: list[str] = []
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++print("هشتگ‌های کنترلی:")
++txt, o = textprep.parse_directives("سلام #ویدیو #فریدبم دنیا")
++check("متن بدون هشتگ‌ها", txt == "سلام دنیا", txt)
++check("حالت و صدا از هشتگ‌ها", o == {"mode": "video", "voice_id": "fa-farid-deep"}, o)
++txt, o = textprep.parse_directives("#بی‌صدا خبر مهم")
++check("#بی‌صدا پست را رد می‌کند", o.get("skip") is True, o)
++txt, o = textprep.parse_directives("#بی‌صدا خبر")
++check("نیم‌فاصله در هشتگ نادیده گرفته می‌شود", o.get("skip") is True, o)
++txt, o = textprep.parse_directives("متن معمولی بدون هشتگ")
++check("پست بی‌هشتگ دست‌نخورده است", txt == "متن معمولی بدون هشتگ" and o == {}, (txt, o))
++txt, o = textprep.parse_directives("خبر #متن")
++check("#متن فقط علامت صادرات می‌گذارد", o == {"export": True} and txt == "خبر", (txt, o))
++
++print("زیرنویس SRT:")
++words = [{"text": w, "start": i * 0.5, "end": i * 0.5 + 0.4} for i, w in enumerate("یک دو سه چهار پنج شش هفت هشت نه".split())]
++srt = subtitles.to_srt(words)
++check("شماره‌گذاری بلوک‌ها از ۱", srt.startswith("1\n00:00:00,000 --> "), srt[:40])
++check("هر بلوک حداکثر ۷ کلمه", all(len(c[2].split()) <= 7 for c in subtitles.cues(words)))
++check("زمان با فرمت SRT", "00:00:03,000" in srt or "00:00:03,400" in srt, srt[:120])
++
++print("گفتگو و ترجمه و بشنو:")
++segs = textprep.split_dialog("علی: سلام\nنگار: سلام خوبی؟\nادامه‌ی نگار\nعلی: خوبم")
++check("سه بخش با دو گوینده", [w for w, _ in segs] == ["علی", "نگار", "علی"], segs)
++check("خط بی‌نام به گوینده‌ی قبلی می‌چسبد", "ادامه" in segs[1][1], segs)
++check("یک گوینده گفتگو نیست", textprep.split_dialog("علی: سلام\nعلی: خداحافظ") == [])
++_, o = textprep.parse_directives("متن #گفتگو #بشنو #انگلیسی")
++check("هشتگ‌های گفتگو/بشنو/انگلیسی شناسایی می‌شوند",
++      o == {"dialog": True, "listen": True, "translate": True}, o)
++
++print("توضیح تصویر و آواتار:")
++_, o = textprep.parse_directives("عکس #بدون‌توضیح")
++check("#بدون‌توضیح توضیح تصویر را خاموش می‌کند", o == {"no_alt": True}, o)
++import io as _io
++from PIL import Image as _Image
++_buf = _io.BytesIO(); _Image.new("RGB", (300, 300), (230, 80, 60)).save(_buf, "PNG")
++media.set_brand_avatar(_buf.getvalue())
++check("آواتار کانال ثبت شد", media._BRAND.get("avatar") is not None)
++media.set_brand_avatar(b"not-an-image")
++check("آواتار خراب، ویدیو را نمی‌شکند", media._BRAND.get("avatar") is None)
++media.set_brand_avatar(_buf.getvalue())
++_lay = media.prepare_layout("سلام دنیا", "fa", "کانال تست")
++media.render_frame(_lay, Path(tempfile.gettempdir()) / "voicify_brand_test.png", active=None)
++check("فریم برندشده ساخته شد", (Path(tempfile.gettempdir()) / "voicify_brand_test.png").exists())
++media.set_brand_avatar(None)
++
++print("بی‌صدا و لیست سیاه (مسیر پردازش):")
++sent: list[str] = []
++
++
++class FakeTG:
++    async def send_message(self, chat_id, text, **kw):
++        sent.append(text)
++        return {"message_id": 1}
++
++    async def me(self):
++        return {"id": 42}
++
++    async def member(self, chat_id, user_id):
++        return {"status": "administrator", "can_post_messages": True, "can_edit_messages": True, "can_delete_messages": False}
++
++
++handlers._tg = lambda: FakeTG()
++
++
++async def main() -> None:
++    called = []
++
++    async def no_settings(*a, **k):
++        called.append(1)
++        return {"enabled": 1, "mode": "voice", "voice_id": "auto", "daily_limit": 0}
++
++    store.get_settings = no_settings
++    await handlers.handle_post({"chat": {"id": -100, "type": "channel"}, "message_id": 7, "text": "#بی‌صدا خبر", "settings": None})
++    check("پست #بی‌صدا هیچ تبدیلی شروع نمی‌کند", not called, called)
++
++    await store.set_kv("banned", [-200])
++    await handlers.handle_post({"chat": {"id": -200, "type": "channel"}, "message_id": 8, "text": "خبر", "settings": None})
++    check("چت مسدودشده نادیده گرفته می‌شود", not called, called)
++
++    await handlers.handle_setup({"chat": {"id": -300, "type": "channel", "title": "کانال من"}, "from": {"id": 5}})
++    check("چک‌لیست راه‌اندازی به مالک فرستاده شد", any("فعال شد" in s and "⚠️" in s for s in sent), sent[-1:])
++
++
++asyncio.run(main())
++
++print()
++if FAILS:
++    print(f"❌ {len(FAILS)} تست ناموفق")
++    sys.exit(1)
++print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/scripts/test_quota.py b/scripts/test_quota.py
+new file mode 100644
+index 0000000..5257cce
+--- /dev/null
++++ b/scripts/test_quota.py
+@@ -0,0 +1,63 @@
++"""تست سهمیه‌ها و تنظیمات زنده (حالت محلی، بدون شبکه).
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_quota.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-test-")
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import store  # noqa: E402
++
++FAILS: list[str] = []
++
++
++def run(coro):
++    return asyncio.run(coro)
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++G = store.GLOBAL_KEY
++
++print("سهمیه‌ی کاربر:")
++check("تبدیل اول با سقف 2 مجاز است", run(store.reserve([(111, 2), (G, 0)])) is None)
++check("تبدیل دوم مجاز است", run(store.reserve([(111, 2), (G, 0)])) is None)
++check("تبدیل سوم رد می‌شود", run(store.reserve([(111, 2), (G, 0)])) == 0)
++check("کاربر دیگر تحت تأثیر نیست", run(store.reserve([(222, 2), (G, 0)])) is None)
++
++print("سقف کل سرویس:")
++check("تبدیل اول از سقف کل ۳ مجاز", run(store.reserve([(333, 0), (G, 3)])) is None)
++check("تبدیل دوم مجاز", run(store.reserve([(444, 0), (G, 3)])) is None)
++check("تبدیل سوم مجاز", run(store.reserve([(555, 0), (G, 3)])) is None)
++check("تبدیل چهارم به‌خاطر سقف کل رد می‌شود", run(store.reserve([(666, 5), (G, 3)])) == 1)
++check("رد شدن به‌خاطر سقف کل، سهمیه‌ی کاربر را مصرف نمی‌کند",
++      run(store.used_today(666)) == 0, run(store.used_today(666)))
++
++print("تنظیمات زنده:")
++check("مقدار پیش‌فرض برمی‌گردد", run(store.get_kv("guest_tts", True)) is True)
++run(store.set_kv("guest_tts", False))
++check("بعد از تغییر، مقدار جدید خوانده می‌شود", run(store.get_kv("guest_tts", True)) is False)
++run(store.set_kv("global_daily_cap", 50))
++check("عدد هم ذخیره می‌شود", run(store.get_kv("global_daily_cap", 0)) == 50)
++
++print("آمار ادمین:")
++ov = run(store.admin_overview())
++check("جمع تبدیل‌های امروز سرویس شمرده شده", ov["global_today"] == 3, ov)
++
++print()
++if FAILS:
++    print(f"❌ {len(FAILS)} تست ناموفق")
++    sys.exit(1)
++print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/service/app/config.py b/service/app/config.py
+index 220644a..dbadecf 100644
+--- a/service/app/config.py
++++ b/service/app/config.py
+@@ -76,6 +76,10 @@ class Config:
+     # آیا کاربران عادی هم بتوانند در پیام خصوصی متن بفرستند و صدا بگیرند؟
+     # 0 = خیر (فقط مالک) — جلوگیری از مصرف بی‌جهت Actions
+     guest_tts: bool = True
++    # سقف روزانهٔ هر کاربر در پیام خصوصی (۰ = نامحدود)
++    user_daily_limit: int = 0
++    # سقف روزانهٔ کل سرویس روی همه‌ی کاربران/کانال‌ها (۰ = نامحدود)
++    global_daily_cap: int = 0
+ 
+     # صف داخلی سرویس
+     queue_size: int = 200
+@@ -127,6 +131,8 @@ _config = Config(
+     video_style=(os.getenv("VIDEO_STYLE", "karaoke").strip().lower() or "karaoke"),
+     admin_ids=_ids(os.getenv("ADMIN_IDS", "")),
+     guest_tts=_bool(os.getenv("GUEST_TTS"), True),
++    user_daily_limit=int(os.getenv("USER_DAILY_LIMIT", "0") or 0),
++    global_daily_cap=int(os.getenv("GLOBAL_DAILY_CAP", "0") or 0),
+     queue_size=int(os.getenv("QUEUE_SIZE", "200")),
+ )
+ 
+diff --git a/service/app/digest.py b/service/app/digest.py
+new file mode 100644
+index 0000000..1c03a4e
+--- /dev/null
++++ b/service/app/digest.py
+@@ -0,0 +1,225 @@
++"""حالت «خلاصه‌ی پرسش» (convert_mode = digest).
++
++پست‌های جدیدِ کانال جمع می‌شوند. هر چند ساعت (DIGEST_EVERY_MIN، پیش‌فرض ۱۲۰)
++یک پیام خصوصی به مالک کانال می‌رود با فهرست پست‌ها و دکمه‌ی انتخاب.
++
++  • مالک هر پست را انتخاب می‌کند و «تبدیل انتخاب‌ها» را می‌زند؛ پاسخ صوتی
++    هر پست به‌عنوان ریپلای به همان پستِ کانال فرستاده می‌شود.
++  • اگر تا ۳۰ دقیقه پاسخ داده نشود، پیام خلاصه پاک می‌شود و هیچ تبدیلی انجام
++    نمی‌شود (پست‌ها «رها» می‌شوند).
++  • متن پست‌ها حداکثر ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود.
++
++اجرای دوره‌ای: tick() از زمان‌بندی گیت‌هاب (هر ۳۰ دقیقه) صدا زده می‌شود.
++"""
++
++from __future__ import annotations
++
++import os
++import shutil
++import tempfile
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++from typing import Any
++
++from . import engines, handlers, media, store, textprep
++from .config import CFG
++
++EVERY_MIN = int(os.getenv("DIGEST_EVERY_MIN", "120") or 120)
++DECIDE_MIN = 30       # مهلت پاسخ مالک
++PENDING_MIN = 180     # حداکثر نگه‌داری متن پست
++MAX_ITEMS = 10        # پست‌ها در هر خلاصه
++
++
++def _parse(ts: str | None) -> datetime | None:
++    if not ts:
++        return None
++    try:
++        return datetime.strptime(ts[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
++    except ValueError:
++        return None
++
++
++def _preview(text: str | None, n: int = 70) -> str:
++    one = " ".join((text or "").split())
++    return one if len(one) <= n else one[: n - 1] + "…"
++
++
++def _render(did: int, items: list[dict[str, Any]], sel: set[int], title: str) -> tuple[str, dict[str, Any]]:
++    lines = [f"🗓 پست‌های جدید «{title}»", ""]
++    rows: list[list[dict[str, str]]] = []
++    buttons: list[dict[str, str]] = []
++    for i, it in enumerate(items):
++        mark = "✅" if it["id"] in sel else "⬜"
++        lines.append(f"{i + 1}. {_preview(it.get('text'))}")
++        buttons.append({"text": f"{mark} {i + 1}", "callback_data": f"dg:{did}:t:{i}"})
++        if len(buttons) == 5:
++            rows.append(buttons)
++            buttons = []
++    if buttons:
++        rows.append(buttons)
++    rows.append([
++        {"text": "✔️ تبدیل انتخاب‌ها", "callback_data": f"dg:{did}:ok"},
++    ])
++    rows.append([
++        {"text": "همه", "callback_data": f"dg:{did}:all"},
++        {"text": "هیچ‌کدام", "callback_data": f"dg:{did}:none"},
++    ])
++    lines += ["", f"شماره‌ها را انتخاب کنید و «تبدیل انتخاب‌ها» را بزنید.",
++              f"بدون پاسخ تا {DECIDE_MIN} دقیقه، این پیام پاک می‌شود و تبدیلی انجام نمی‌شود."]
++    return "\n".join(lines), {"inline_keyboard": rows}
++
++
++async def enqueue(chat_id: int, message_id: int, text: str, opts: dict[str, Any]) -> None:
++    await store.queue_add(chat_id, message_id, text, opts)
++
++
++async def _send_digest(chat_id: int, pend: list[dict[str, Any]]) -> None:
++    settings = await store.get_settings(chat_id, None)
++    owner = settings.get("added_by")
++    if not owner:
++        print(f"[digest] مالک کانال {chat_id} ثبت نشده؛ خلاصه فرستاده نشد")
++        return
++    items = pend[:MAX_ITEMS]
++    did = await store.digest_create(chat_id, int(owner), [int(p["id"]) for p in items])
++    if not did:
++        return
++    text, kb = _render(did, items, set(), str(settings.get("title") or chat_id))
++    try:
++        res = await handlers._tg().send_message(int(owner), text, reply_markup=kb)
++    except Exception as exc:  # noqa: BLE001 — مالک هنوز ربات را در خصوصی استارت نکرده
++        print(f"[digest] پیام به مالک {owner} نرسید: {exc}")
++        await store.digest_update(did, status="expired")
++        return
++    await store.digest_update(did, message_id=int(res.get("message_id") or 0))
++
++
++async def _expire(d: dict[str, Any]) -> None:
++    if d.get("message_id"):
++        await handlers._tg().delete_message(int(d["owner_id"]), int(d["message_id"]))
++    await store.digest_update(int(d["id"]), status="expired")
++    for pid in d.get("ids", []):
++        p = await store.queue_get(int(pid))
++        if p and p.get("status") == "waiting":
++            await store.queue_set(int(pid), "dropped")
++
++
++async def tick() -> None:
++    """یک نوبت کار دوره‌ای: منقضی‌کردن، و فرستادن خلاصه‌های تازه."""
++    now = datetime.now(timezone.utc)
++    await store.queue_expire(PENDING_MIN)
++
++    for d in await store.digest_list("open"):
++        created = _parse(d.get("created_at"))
++        if created and now - created >= timedelta(minutes=DECIDE_MIN):
++            await _expire(d)
++
++    open_chats = {int(d["chat_id"]) for d in await store.digest_list("open")}
++    for chat_id in await store.queue_chats("waiting"):
++        if chat_id in open_chats:
++            continue
++        last = _parse(await store.digest_last_at(chat_id))
++        if last and now - last < timedelta(minutes=EVERY_MIN):
++            continue
++        pend = await store.queue_list(chat_id, "waiting")
++        if pend:
++            await _send_digest(chat_id, pend)
++
++
++async def on_callback(payload: dict[str, Any]) -> None:
++    """دکمه‌های خلاصه: dg:<id>:t:<i> · dg:<id>:all · dg:<id>:none · dg:<id>:ok"""
++    tg = handlers._tg()
++    cb_id = payload.get("callback_id") or ""
++    sender = int((payload.get("from") or {}).get("id") or 0)
++    parts = (payload.get("data") or "").split(":")
++    try:
++        did, act = int(parts[1]), parts[2]
++    except (IndexError, ValueError):
++        await tg.answer_callback(cb_id)
++        return
++
++    d = await store.digest_get(did)
++    if not d or d.get("status") != "open":
++        await tg.answer_callback(cb_id, "این پرسش دیگر فعال نیست.", alert=True)
++        return
++    if sender != int(d["owner_id"]):
++        await tg.answer_callback(cb_id, "🔒 فقط مالک کانال می‌تواند انتخاب کند.", alert=True)
++        return
++
++    ids = [int(x) for x in d.get("ids", [])]
++    sel = set(int(x) for x in d.get("selected", []))
++
++    if act == "t" and len(parts) > 3 and parts[3].isdigit() and int(parts[3]) < len(ids):
++        pid = ids[int(parts[3])]
++        sel.symmetric_difference_update({pid})
++        await store.digest_update(did, selected=sorted(sel))
++        await tg.answer_callback(cb_id)
++        await _refresh(d, ids, sel)
++        return
++    if act == "all":
++        sel = set(ids)
++        await store.digest_update(did, selected=sorted(sel))
++        await tg.answer_callback(cb_id)
++        await _refresh(d, ids, sel)
++        return
++    if act == "none":
++        await store.digest_update(did, selected=[])
++        await tg.answer_callback(cb_id)
++        await _refresh(d, ids, set())
++        return
++    if act == "ok":
++        await tg.answer_callback(cb_id, "در حال ساخت صداها…")
++        await _finish(d, ids, sel)
++        return
++    await tg.answer_callback(cb_id)
++
++
++async def _refresh(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
++    items = []
++    for pid in ids:
++        p = await store.queue_get(pid)
++        items.append({"id": pid, "text": (p or {}).get("text")})
++    settings = await store.get_settings(int(d["chat_id"]), None)
++    text, kb = _render(int(d["id"]), items, sel, str(settings.get("title") or d["chat_id"]))
++    try:
++        await handlers._tg().call(
++            "editMessageText",
++            chat_id=int(d["owner_id"]),
++            message_id=int(d["message_id"]),
++            text=text,
++            reply_markup=kb,
++        )
++    except Exception as exc:  # noqa: BLE001
++        print(f"[digest] به‌روزرسانی پیام خلاصه شکست خورد: {exc}")
++
++
++async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
++    did = int(d["id"])
++    chat_id = int(d["chat_id"])
++    await store.digest_update(did, status="done", selected=sorted(sel))
++    settings = await store.get_settings(chat_id, None)
++    done = 0
++    for pid in ids:
++        p = await store.queue_get(pid)
++        if not p or p.get("status") != "waiting":
++            continue
++        if pid not in sel or not p.get("text"):
++            await store.queue_set(pid, "dropped")
++            continue
++        try:
++            opts = p.get("opts") or {}
++            body = await handlers.alt_text_for(str(p["text"]), opts.get("photo_file_id"))
++            await handlers.send_post_audio(chat_id, int(p["message_id"]), body, settings, opts)
++            await store.queue_set(pid, "done")
++            done += 1
++        except Exception as exc:  # noqa: BLE001 — یک شکست نباید بقیه‌ی انتخاب‌ها را بخواباند
++            print(f"[digest] تبدیل پست {pid} شکست خورد: {exc}")
++            await store.queue_set(pid, "dropped")
++    try:
++        await handlers._tg().call(
++            "editMessageText",
++            chat_id=int(d["owner_id"]),
++            message_id=int(d["message_id"]),
++            text=f"✅ {done} پست از {len(sel)} پست انتخاب‌شده، صوتی شد.",
++        )
++    except Exception:  # noqa: BLE001
++        pass
+diff --git a/service/app/engines/__init__.py b/service/app/engines/__init__.py
+index d099848..24c8feb 100644
+--- a/service/app/engines/__init__.py
++++ b/service/app/engines/__init__.py
+@@ -15,6 +15,7 @@
+ 
+ from __future__ import annotations
+ 
++import asyncio
+ import shutil
+ from dataclasses import dataclass
+ from pathlib import Path
+@@ -22,6 +23,7 @@ from typing import Awaitable, Callable
+ 
+ from ..config import CFG
+ from .edge import (
++    VOICE_MAP,
+     resolve_tune,
+     resolve_voice,
+     synthesize_edge,
+@@ -55,10 +57,24 @@ def _engines() -> list[Engine]:
+     ]
+ 
+ 
++async def _retry(factory, tries: int = 3):
++    """چند بار تلاش دوباره با فاصله‌ی افزایشی (خطاهای گذرای شبکه‌ی edge-tts)."""
++    last: Exception | None = None
++    for attempt in range(tries):
++        try:
++            return await factory()
++        except Exception as exc:  # noqa: BLE001
++            last = exc
++            if attempt + 1 < tries:
++                await asyncio.sleep(1.5 * (attempt + 1))
++    assert last is not None
++    raise last
++
++
+ async def _call(fn, name: str, text: str, voice: str, lang: str, out: Path, tune: dict):
+     """فقط موتور edge لحنِ (سرعت/زیر و بمی) مخصوصِ صدای انتخابی را می‌گیرد."""
+     if name == "edge":
+-        return await fn(text, voice, lang, out, tune=tune)
++        return await _retry(lambda: fn(text, voice, lang, out, tune=tune))
+     return await fn(text, voice, lang, out)
+ 
+ 
+@@ -106,7 +122,7 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
+ 
+     out = workdir / "tts_timed.mp3"
+     try:
+-        path, words = await synthesize_edge_timed(text, voice, lang, out, tune=tune)
++        path, words = await _retry(lambda: synthesize_edge_timed(text, voice, lang, out, tune=tune))
+         if path.exists() and path.stat().st_size >= 512:
+             return Synthesis(path=path, engine="edge", voice=voice, words=words or None)
+         out.unlink(missing_ok=True)
+diff --git a/service/app/handlers.py b/service/app/handlers.py
+index eea04c3..9d7ee20 100644
+--- a/service/app/handlers.py
++++ b/service/app/handlers.py
+@@ -9,7 +9,7 @@ import traceback
+ from pathlib import Path
+ from typing import Any
+ 
+-from . import engines, llm, media, monitor, store, textprep
++from . import engines, llm, media, monitor, store, subtitles, textprep
+ from .config import CFG
+ from .settings_ui import (
+     ROLE_BADGE,
+@@ -100,7 +100,8 @@ USER_HELP_TEXT = (
+     "/help — همین راهنما\n"
+     "/ping — تست اتصال\n"
+     "/status — وضعیت\n"
+-    "/whoami — نمایش آیدی تلگرام شما\n\n"
++    "/whoami — نمایش آیدی تلگرام شما\n"
++    "/mystats — آمار و سهمیه‌ی باقی‌مانده‌ی امروز شما\n\n"
+     "⚙️ تنظیمات و پنل مدیریت فقط برای مدیر ربات در دسترس است."
+ )
+ 
+@@ -175,6 +176,100 @@ _VOICE_NAMES = {
+ }
+ 
+ 
++def _na(value: Any) -> str:
++    """مقدار ناموجود (مثلاً آمار محلی در حالت تولید) → «—»."""
++    return "—" if value is None else str(value)
++
++
++async def _send_dialogue(chat_id, segments, mode, workdir: Path, reply_to, link) -> None:
++    """هر گوینده یک صدای ثابت دارد؛ بخش‌ها پشت‌سرهم خوانده و یک فایل می‌شوند."""
++    lang = "fa" if any(textprep.detect_lang(t) == "fa" for _, t in segments) else "en"
++    pool = ["fa-farid", "fa-dilara"] if lang == "fa" else ["en-guy", "en-aria"]
++    order: list[str] = []
++    for who, _ in segments:
++        if who not in order:
++            order.append(who)
++    voice_of = {who: pool[i % len(pool)] for i, who in enumerate(order)}
++
++    parts: list[Path] = []
++    for i, (who, seg) in enumerate(segments, start=1):
++        prepared = textprep.prepare(seg, voice_of[who])
++        if not prepared.text.strip():
++            continue
++        seg_dir = workdir / f"seg_{i}"
++        seg_dir.mkdir(parents=True, exist_ok=True)
++        synth = await engines.synthesize(prepared.text, voice_of[who], prepared.lang, seg_dir)
++        parts.append(synth.path)
++    if not parts:
++        return
++
++    combined = await media.concat_audio(parts, workdir / "dialog.mp3")
++    voice_path = await media.to_voice(combined, workdir / "dialog.ogg")
++    caption = "🎭 گفتگو: " + " · ".join(order)
++    if link:
++        caption += f"\n{link}"
++    if mode in ("voice", "both"):
++        await _tg().send_voice(chat_id, voice_path, caption=caption, reply_to=reply_to)
++    if mode in ("video", "both"):
++        full = "\n".join(f"{who}: {seg}" for who, seg in segments)
++        poster = media.render_poster(full, workdir / "dialog_poster.png", lang, None)
++        video = await media.make_video(poster, voice_path, workdir / "dialog.mp4")
++        await _tg().send_video(chat_id, video, caption=caption, reply_to=reply_to)
++
++
++async def send_post_audio(chat_id, reply_to, text: str, settings: dict, opts: dict) -> None:
++    """پست ذخیره‌شده را (با هشتگ‌های همان پست) صوتی/ویدیویی و ریپلای به خود پست می‌فرستد."""
++    mode = str(opts.get("mode") or settings.get("mode", "voice"))
++    voice_id = str(opts.get("voice_id") or settings.get("voice_id", "auto"))
++    prepared = textprep.prepare(text, voice_id)
++    if not prepared.text.strip():
++        return
++    link = textprep.post_link({"username": settings.get("username")}, reply_to)
++    if mode in ("video", "both"):
++        media.set_brand_avatar(await _tg().channel_avatar(chat_id))
++    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
++    try:
++        for i, chunk in enumerate(textprep.split_long(prepared.text, CFG.voice_max_chars), start=1):
++            synth = await engines.synthesize(chunk, voice_id, prepared.lang, workdir)
++            ogg = await media.to_voice(synth.path, workdir / f"post_{i}.ogg")
++            part = f" ({i})" if i > 1 else ""
++            if mode in ("voice", "both"):
++                cap = "🎙️ صوتی شد" + part + (f"\n{link}" if link else "")
++                await _tg().send_voice(chat_id, ogg, caption=cap, reply_to=reply_to)
++            if mode in ("video", "both"):
++                poster = media.render_poster(chunk[: CFG.max_chars], workdir / f"poster_{i}.png", prepared.lang, None)
++                video = await media.make_video(poster, ogg, workdir / f"post_{i}.mp4")
++                await _tg().send_video(chat_id, video, caption=("🎬 ویدیو" + part + (f"\n{link}" if link else "")), reply_to=reply_to)
++    finally:
++        shutil.rmtree(workdir, ignore_errors=True)
++
++
++async def _send_listen(chat_id, reply_to, text: str, settings: dict) -> None:
++    """صدای یک پیام به درخواست کاربر (دکمه‌ی 🔊 بشنو)."""
++    voice_id = str(settings.get("voice_id", "auto"))
++    prepared = textprep.prepare(text, voice_id)
++    if not prepared.text.strip():
++        return
++    workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
++    try:
++        synth = await engines.synthesize(prepared.text[: CFG.voice_max_chars], voice_id, prepared.lang, workdir)
++        ogg = await media.to_voice(synth.path, workdir / "listen.ogg")
++        await _tg().send_voice(chat_id, ogg, caption="🎙️ صوتی شد", reply_to=reply_to)
++    finally:
++        shutil.rmtree(workdir, ignore_errors=True)
++
++
++async def _send_transcript(chat_id, text: str, synth, workdir: Path, i: int, reply_to) -> None:
++    """متن پست و (اگر زمان‌بندی کلمه‌ها باشد) زیرنویس SRT را به‌صورت فایل می‌فرستد."""
++    txt = workdir / f"post_{i}.txt"
++    txt.write_text(text, encoding="utf-8")
++    await _tg().send_document(chat_id, txt, caption="📝 متن پست", reply_to=reply_to)
++    if synth.words:
++        srt = workdir / f"post_{i}.srt"
++        srt.write_text(subtitles.to_srt(synth.words), encoding="utf-8")
++        await _tg().send_document(chat_id, srt, caption="🎞 زیرنویس SRT", reply_to=reply_to)
++
++
+ async def _voice_info(voice: str, media_path) -> str:
+     """خط کوتاه «گوینده · مدت» برای کپشن ویدیو/ویس."""
+     name = _VOICE_NAMES.get(voice, voice or "")
+@@ -187,6 +282,57 @@ async def _voice_info(voice: str, media_path) -> str:
+     return " · ".join(parts)
+ 
+ 
++async def handle_setup(payload: dict[str, Any]) -> None:
++    """وقتی ربات به کانال اضافه یا ادمین می‌شود: چک‌لیست دسترسی‌ها را برای مالک می‌فرستد."""
++    chat = payload.get("chat") or {}
++    owner = _sender(payload)
++    chat_id = int(chat.get("id") or 0)
++    if not owner or not chat_id:
++        return
++    me = await _tg().me()
++    m = await _tg().member(chat_id, int(me.get("id") or 0))
++    title = chat.get("title") or str(chat_id)
++    lines = [f"🎙️ Voicify در «{title}» فعال شد.", ""]
++    if m.get("status") != "administrator":
++        lines.append("❌ ربات هنوز ادمین نیست. آن را ادمین کنید تا پست‌ها را بخواند.")
++    else:
++        checks = [
++            ("can_post_messages", "ارسال پست (برای خروجی صوتی/ویدیو)"),
++            ("can_edit_messages", "ویرایش پست (وقتی پست ویرایش می‌شود)"),
++            ("can_delete_messages", "حذف پیام‌های قبلی ربات (پاک‌سازی)"),
++        ]
++        for key, label in checks:
++            lines.append(("✅ " if m.get(key) else "⚠️ ") + label)
++    lines += [
++        "",
++        "تنظیمات: /settings (در همین گفتگو یا در خود کانال)",
++        "هشتگ‌های کنترلی هر پست: #بی‌صدا · #ویدیو · #فریدبم · #متن",
++        "حریم خصوصی: /privacy",
++    ]
++    try:
++        await _tg().send_message(owner, "\n".join(lines))
++    except Exception as exc:  # noqa: BLE001 — اگر مالک هنوز ربات را در خصوصی استارت نکرده باشد
++        print(f"[setup] پیام راه‌اندازی به {owner} نرسید: {exc}")
++
++
++async def alt_text_for(text: str, photo_id: Any) -> str:
++    """اگر پست عکس دارد، توضیح کوتاه آن (Gemini) را به ابتدای متن اضافه می‌کند.
++
++    بدون کلید GEMINI_API_KEY یا در خطا، متن اصلی برگردانده می‌شود.
++    """
++    if not photo_id or not text.strip() or not CFG.gemini_api_key:
++        return text
++    raw = await _tg().download(str(photo_id))
++    if not raw:
++        return text
++    lang_hint = "fa" if textprep.detect_lang(text) == "fa" else "en"
++    desc = await llm.describe_image(raw, lang_hint)
++    if not desc:
++        return text
++    label = "توضیح تصویر: " if lang_hint == "fa" else "Image: "
++    return f"{label}{desc}\n{text}"
++
++
+ async def handle_post(payload: dict[str, Any]) -> None:
+     chat = payload.get("chat") or {}
+     chat_id = int(chat.get("id", 0))
+@@ -197,6 +343,16 @@ async def handle_post(payload: dict[str, Any]) -> None:
+     if textprep.looks_like_command(text):
+         return await handle_command(payload)
+ 
++    # هشتگ‌های کنترلی (#بی‌صدا، #ویدیو، #فریدبم، #متن …) و لیست سیاه
++    text, directives = textprep.parse_directives(text)
++    if directives.get("skip"):
++        print(f"[directive] پست {message_id} با #بی‌صدا رد شد")
++        return
++    banned = set(await store.get_kv("banned", []) or [])
++    if chat_id in banned:
++        print(f"[ban] چت مسدود {chat_id} نادیده گرفته شد")
++        return
++
+     settings = payload.get("settings") or await store.get_settings(
+         _settings_target(chat), chat
+     )
+@@ -204,13 +360,59 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         return
+     if payload.get("edit") and not settings.get("edit_updates", 1):
+         return
++    # هشتگ‌ها فقط برای همین پست اعمال می‌شوند (تنظیم کانال تغییر نمی‌کند)
++    settings = {**settings, **{k: v for k, v in directives.items() if k in ("mode", "voice_id")}}
++
++    # حالت «خلاصه‌ی پرسش»: پست جمع می‌شود و مالک هر چند ساعت انتخاب می‌کند
++    if settings.get("convert_mode") == "digest":
++        if payload.get("edit") or not text.strip():
++            return
++        from . import digest
++
++        opts = {k: v for k, v in directives.items() if k in ("mode", "voice_id", "dialog", "translate")}
++        # شناسه‌ی عکس را نگه می‌داریم تا توضیح تصویر موقع تبدیل ساخته شود
++        if payload.get("photo_file_id") and not directives.get("no_alt"):
++            opts["photo_file_id"] = str(payload["photo_file_id"])
++        await digest.enqueue(chat_id, int(message_id or 0), text, opts)
++        return
++
++    # #بشنو: به‌جای ساختن صدا، متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود (صدا فقط بر درخواست)
++    if directives.get("listen") and text.strip():
++        await _tg().send_message(
++            chat_id,
++            text.strip()[:3900],
++            reply_to=message_id,
++            reply_markup={"inline_keyboard": [[{"text": "🔊 بشنو", "callback_data": "listen"}]]},
++        )
++        return
++
++    # توضیح تصویر برای نابینایان: اگر پست عکس دارد، در ابتدای متن توصیف می‌شود (#بدون‌توضیح برای خاموش‌کردن)
++    if not directives.get("no_alt"):
++        text = await alt_text_for(text, payload.get("photo_file_id"))
++
++    # #انگلیسی / #ترجمه: ترجمه با Gemini (رایگان)؛ اگر نشد، متن اصلی خوانده می‌شود
++    if directives.get("translate"):
++        translated = await llm.translate(text, "English")
++        if translated:
++            text = translated
++            if "voice_id" not in directives:
++                settings = {**settings, "voice_id": "en-aria"}
++        else:
++            print(f"[translate] ترجمه‌ی پست {message_id} انجام نشد؛ متن اصلی خوانده می‌شود")
+ 
+     # ── کنترل دسترسی در پیام خصوصی (غیر از دستورات) ──
+     # کاربر عادی فقط وقتی اجازه‌ی تبدیل متن به صدا را دارد که GUEST_TTS روشن باشد.
+-    if str(chat.get("type") or "") == "private":
++    is_private = str(chat.get("type") or "") == "private"
++    if is_private:
+         sender = _sender(payload)
+-        if sender not in CFG.admin_ids and not CFG.guest_tts:
++        guest_on = bool((await store.get_kv("guest_tts", CFG.guest_tts)))
++        if sender not in CFG.admin_ids and not guest_on:
+             print(f"[access] پیام خصوصی کاربر غیرمجاز {sender} نادیده گرفته شد")
++            await _tg().send_message(
++                chat_id,
++                "🔒 تبدیل متن در پیام خصوصی فعلاً برای همه غیرفعال است.",
++                reply_to=message_id,
++            )
+             return
+ 
+     prepared = textprep.prepare(text, str(settings.get("voice_id", "auto")))
+@@ -225,9 +427,28 @@ async def handle_post(payload: dict[str, Any]) -> None:
+     mode = str(settings.get("mode", "voice"))
+     limit = CFG.voice_max_chars if mode == "voice" else CFG.max_chars
+ 
+-    # سقف روزانه
+-    if not store.quota_ok(chat_id, int(settings.get("daily_limit", 0) or 0)):
+-        print(f"[quota] سقف روزانه کانال {chat_id} رسید — رد شد")
++    # ── سهمیه‌ها ──
++    # کانال: سقف روزانه‌ی همان کانال (تنظیمات کانال).
++    # پیام خصوصی: سقف هر کاربر (پنل ادمین یا USER_DAILY_LIMIT، وگرنه سقف سراسری تنظیمات).
++    # همیشه: سقف کل سرویس (پنل ادمین یا GLOBAL_DAILY_CAP).
++    if is_private:
++        user_limit = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0) or int(
++            settings.get("daily_limit", 0) or 0
++        )
++    else:
++        user_limit = int(settings.get("daily_limit", 0) or 0)
++    global_cap = int((await store.get_kv("global_daily_cap", CFG.global_daily_cap)) or 0)
++
++    hit = await store.reserve([(chat_id, user_limit), (store.GLOBAL_KEY, global_cap)])
++    if hit is not None:
++        print(f"[quota] سهمیه‌ی {'کاربر/کانال' if hit == 0 else 'کل سرویس'} برای {chat_id} پر است — رد شد")
++        if is_private:
++            text_msg = (
++                "⛔ سقف روزانه‌ی شما تمام شده است. فردا دوباره امتحان کنید. (/mystats)"
++                if hit == 0
++                else "⛔ ظرفیت امروز سرویس تمام شده است. فردا دوباره امتحان کنید."
++            )
++            await _tg().send_message(chat_id, text_msg, reply_to=message_id)
+         return
+ 
+     job_id = store.start_job(chat_id, message_id, len(text), mode)
+@@ -259,6 +480,13 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         voice = engines.resolve_voice(str(settings.get("voice_id", "auto")), prepared.lang)
+         link = textprep.post_link(chat, message_id)
+ 
++        # #گفتگو: هر گوینده (نام: متن) صدای جدا می‌گیرد
++        segments = textprep.split_dialog(text) if directives.get("dialog") else []
++        if segments:
++            await _send_dialogue(chat_id, segments, mode, workdir, message_id, link)
++            store.finish_job(job_id, status="done", engine="edge", seconds=round(time.time() - t0, 2))
++            return
++
+         # ── ادیت پست: حذف خروجی‌های قبلی ──
+         if payload.get("edit"):
+             for old_id in store.get_render(chat_id, message_id):
+@@ -269,6 +497,10 @@ async def handle_post(payload: dict[str, Any]) -> None:
+         style = str(settings.get("video_style") or CFG.video_style or "karaoke").lower()
+         karaoke = want_video and style == "karaoke"
+ 
++        if want_video:
++            # آواتار کانال یک‌بار برای کل این پست گرفته می‌شود (برندسازی ویدیو)
++            media.set_brand_avatar(await _tg().channel_avatar(chat_id))
++
+         for i, chunk in enumerate(chunks, start=1):
+             # برای ویدیوی متحرک، زمان شروع هر کلمه را هم می‌گیریم
+             synth = (
+@@ -328,6 +560,9 @@ async def handle_post(payload: dict[str, Any]) -> None:
+                 sent_ids.append(res["message_id"])
+                 video_file_id = res.get("video", {}).get("file_id")
+ 
++            if directives.get("export"):
++                await _send_transcript(chat_id, chunk, synth, workdir, i, message_id)
++
+         if sent_ids:
+             store.save_render(chat_id, int(message_id or 0), sent_ids)
+ 
+@@ -438,6 +673,86 @@ async def handle_command(payload: dict[str, Any]) -> None:
+         return
+ 
+     # ── مانیتورینگ ──
++    if command == "privacy":
++        await _tg().send_message(
++            chat_id,
++            "🔐 حریم خصوصی Voicify\n\n"
++            "• متن پست‌ها ذخیره نمی‌شود؛ فقط زمان پردازش، تعداد نویسه و شناسه‌ی فایل ارسالی در آمار ثبت می‌شود.\n"
++            "• در حالت «خلاصه‌ی پرسش» متن پست‌های منتظر حداکثر ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود.\n"
++            "• فایل‌های صوتی و ویدیویی فقط برای ارسال ساخته می‌شوند و بعد از پردازش پاک می‌شوند.\n"
++            "• برای کنترل هر پست از هشتگ‌ها استفاده کنید: #بی‌صدا · #ویدیو · #متن",
++            reply_to=reply_to,
++        )
++        return
++
++    if command == "mystats":
++        s = await store.fetch_stats(chat_id)
++        used_today = await store.used_today(chat_id)
++        limit = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0) or int(
++            settings.get("daily_limit", 0) or 0
++        )
++        totals = (s.get("totals") or {}) if s.get("ok", True) else {}
++        left = "نامحدود" if not limit else str(max(limit - used_today, 0))
++        await _tg().send_message(
++            chat_id,
++            f"📊 آمار شما\n"
++            f"امروز: {used_today} تبدیل\n"
++            f"باقی‌مانده‌ی امروز: {left}\n"
++            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}\n"
++            f"🔊 دفعات «بشنو»: {await store.listen_count(chat_id)}",
++            reply_to=reply_to,
++        )
++        return
++
++    if command == "admin":
++        if role != "owner":
++            await _tg().send_message(chat_id, DENY_TEXT, parse_mode="Markdown", reply_to=reply_to)
++            return
++        sub_parts = arg.split(maxsplit=1)
++        sub = sub_parts[0].lower() if sub_parts else ""
++        val = sub_parts[1].strip().lower() if len(sub_parts) > 1 else ""
++        note = ""
++        if sub == "guest" and val in {"on", "off"}:
++            await store.set_kv("guest_tts", val == "on")
++            note = f"✅ پیام خصوصی برای همه: {'روشن' if val == 'on' else 'خاموش'}\n\n"
++        elif sub == "cap" and val.isdigit():
++            await store.set_kv("global_daily_cap", int(val))
++            note = f"✅ سقف کل سرویس روزانه: {val} (۰ = نامحدود)\n\n"
++        elif sub == "userlimit" and val.isdigit():
++            await store.set_kv("user_daily_limit", int(val))
++            note = f"✅ سقف روزانه‌ی هر کاربر: {val} (۰ = نامحدود)\n\n"
++        elif sub in {"ban", "unban"} and val.lstrip("-").isdigit():
++            banned = set(await store.get_kv("banned", []) or [])
++            if sub == "ban":
++                banned.add(int(val))
++            else:
++                banned.discard(int(val))
++            await store.set_kv("banned", sorted(banned))
++            note = f"✅ {'مسدود' if sub == 'ban' else 'آزاد'} شد: {val}\n\n"
++        elif sub:
++            note = "دستور نامعتبر. نمونه: /admin guest off · /admin cap 500 · /admin userlimit 20\n\n"
++
++        ov = await store.admin_overview()
++        guest = bool((await store.get_kv("guest_tts", CFG.guest_tts)))
++        gcap = int((await store.get_kv("global_daily_cap", CFG.global_daily_cap)) or 0)
++        ulim = int((await store.get_kv("user_daily_limit", CFG.user_daily_limit)) or 0)
++        text_out = (
++            note
++            + "👑 پنل مدیریت Voicify\n\n"
++            + f"پیام خصوصی برای همه: {'روشن' if guest else 'خاموش'}\n"
++            + f"سقف کل سرویس: {gcap or 'نامحدود'} · امروز: {ov['global_today']}\n"
++            + f"سقف هر کاربر: {ulim or 'نامحدود'} · کاربران امروز: {_na(ov['users_today'])}\n"
++            + f"کانال‌ها: {_na(ov['channels'])}\n"
++            + f"کل تبدیل‌ها: {_na(ov['jobs_total'])} · ناموفق: {_na(ov['jobs_failed'])}\n\n"
++            + "فرمان‌ها:\n"
++            + "`/admin guest on|off`\n"
++            + "`/admin cap 500` (۰ = بی‌سقف)\n"
++            + "`/admin userlimit 20` (۰ = بی‌سقف)\n"
++            + "`/admin ban <id>` · `/admin unban <id>`"
++        )
++        await _tg().send_message(chat_id, text_out, parse_mode="Markdown", reply_to=reply_to)
++        return
++
+     if command == "jobs":
+         await _tg().send_message(
+             chat_id,
+@@ -477,20 +792,11 @@ async def handle_command(payload: dict[str, Any]) -> None:
+         return
+ 
+     if command == "voice":
+-        valid = {
+-            "auto",
+-            "fa-dilara",
+-            "fa-dilara-slow",
+-            "fa-dilara-deep",
+-            "fa-farid",
+-            "en-aria",
+-            "en-guy",
+-            "en-jenny",
+-        }
++        valid = {"auto", *engines.VOICE_MAP.keys()}
+         if arg.lower() not in valid:
+             await _tg().send_message(
+                 chat_id,
+-                "فرمت: /voice auto|fa-dilara|fa-dilara-slow|fa-dilara-deep|fa-farid",
++                "فرمت: /voice " + "|".join(sorted(valid)),
+                 reply_to=reply_to,
+             )
+             return
+@@ -570,6 +876,19 @@ async def handle_callback(payload: dict[str, Any]) -> None:
+     message_id = payload.get("message_id")
+     sender = (payload.get("from") or {}).get("id")
+ 
++    if data.startswith("dg:"):
++        from . import digest
++
++        await digest.on_callback(payload)
++        return
++
++    if data == "listen" and message_id:
++        await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
++        listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
++        await store.bump_listen(chat_id)
++        await _send_listen(chat_id, int(message_id), payload.get("text") or "", listen_settings)
++        return
++
+     parsed = parse_callback(data)
+     if not parsed or not message_id:
+         await _tg().answer_callback(cb_id)
+@@ -599,6 +918,13 @@ async def handle_callback(payload: dict[str, Any]) -> None:
+         await _tg().answer_callback(cb_id, "🔒 فقط مدیر ربات می‌تواند تنظیمات را تغییر دهد.", alert=True)
+         return
+ 
++    if section == "conv":
++        new_mode = "auto" if settings.get("convert_mode") == "digest" else "digest"
++        settings = await store.put_settings(_settings_target(chat), {"convert_mode": new_mode}, meta=_meta(chat, payload))
++        await _tg().answer_callback(cb_id, "حالت: " + ("خلاصه‌ی پرسش" if new_mode == "digest" else "خودکار"))
++        await _edit(chat_id, int(message_id), settings, chat, kb_main(settings))
++        return
++
+     if section == "close":
+         await _tg().answer_callback(cb_id)
+         try:
+diff --git a/service/app/llm.py b/service/app/llm.py
+index b965ff0..3b81343 100644
+--- a/service/app/llm.py
++++ b/service/app/llm.py
+@@ -67,3 +67,63 @@ async def maybe_summarize(text: str, lang: str) -> str | None:
+     except Exception as exc:  # noqa: BLE001 — خلاصه‌سازی هرگز نباید خطای اصلی را بشکند
+         print(f"[llm] خلاصه‌سازی انجام نشد: {exc}")
+         return None
++
++
++async def translate(text: str, target: str = "English") -> str | None:
++    """ترجمه‌ی متن با Gemini (رایگان). در خطا None برمی‌گرداند و متن اصلی خوانده می‌شود."""
++    if not CFG.gemini_api_key or not text.strip():
++        return None
++    prompt = (
++        f"Translate the following text into fluent {target}. "
++        "Keep numbers and names. Reply with only the translation.\n\n" + text[:12000]
++    )
++    payload = {
++        "contents": [{"parts": [{"text": prompt}]}],
++        "generationConfig": {"maxOutputTokens": 4096, "temperature": 0.2},
++    }
++    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
++    try:
++        async with httpx.AsyncClient(timeout=60) as client:
++            r = await client.post(url, params={"key": CFG.gemini_api_key}, json=payload)
++            if r.status_code != 200:
++                print(f"[llm] ترجمه: Gemini {r.status_code}")
++                return None
++            parts = r.json()["candidates"][0]["content"]["parts"]
++            out = "".join(p.get("text", "") for p in parts).strip()
++            return out or None
++    except Exception as exc:  # noqa: BLE001
++        print(f"[llm] ترجمه انجام نشد: {exc}")
++        return None
++
++
++async def describe_image(data: bytes, lang: str = "fa") -> str | None:
++    """توضیح کوتاه یک عکس برای نابینایان (Gemini، سهمیه‌ی رایگان)."""
++    if not CFG.gemini_api_key or not data:
++        return None
++    import base64
++
++    instruction = (
++        "این عکس را برای شخص نابینا در حداکثر دو جمله‌ی کوتاه توصیف کن. "
++        "فقط توصیف را بنویس، بدون عنوان. به فارسی." if lang == "fa"
++        else "Describe this image for a blind listener in at most two short sentences. Only the description."
++    )
++    payload = {
++        "contents": [{"parts": [
++            {"text": instruction},
++            {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}},
++        ]}],
++        "generationConfig": {"maxOutputTokens": 200, "temperature": 0.2},
++    }
++    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
++    try:
++        async with httpx.AsyncClient(timeout=45) as client:
++            r = await client.post(url, params={"key": CFG.gemini_api_key}, json=payload)
++            if r.status_code != 200:
++                print(f"[llm] توضیح تصویر: Gemini {r.status_code}")
++                return None
++            parts = r.json()["candidates"][0]["content"]["parts"]
++            out = "".join(p.get("text", "") for p in parts).strip()
++            return out[:400] or None
++    except Exception as exc:  # noqa: BLE001
++        print(f"[llm] توضیح تصویر انجام نشد: {exc}")
++        return None
+diff --git a/service/app/main.py b/service/app/main.py
+index fdcca47..3826a47 100644
+--- a/service/app/main.py
++++ b/service/app/main.py
+@@ -39,6 +39,8 @@ async def _consumer() -> None:
+             kind = payload.get("kind", "post")
+             if kind == "callback":
+                 await handlers.handle_callback(payload)
++            elif kind == "setup":
++                await handlers.handle_setup(payload)
+             elif (payload.get("text") or "").lstrip().startswith("/"):
+                 await handlers.handle_command(payload)
+             else:
+diff --git a/service/app/media.py b/service/app/media.py
+index d53c058..5d9fcc6 100644
+--- a/service/app/media.py
++++ b/service/app/media.py
+@@ -390,6 +390,29 @@ def _background(w: int, h: int) -> Image.Image:
+     return img
+ 
+ 
++# آواتار کانال برای برندسازی ویدیو (کش‌شده برای همه‌ی فریم‌ها)
++_BRAND: dict[str, Any] = {"avatar": None}
++
++
++def set_brand_avatar(data: bytes | None) -> None:
++    """آواتار گرد کانال را برای ویدیوهای بعدی ثبت می‌کند (None = بدون آواتار)."""
++    import io
++
++    if not data:
++        _BRAND["avatar"] = None
++        return
++    try:
++        src = Image.open(io.BytesIO(data)).convert("RGBA").resize((120, 120))
++    except Exception as exc:  # noqa: BLE001 — آواتار خراب نباید ویدیو را بشکند
++        print(f"[media] آواتار خوانده نشد: {exc}")
++        _BRAND["avatar"] = None
++        return
++    mask = Image.new("L", (120, 120), 0)
++    ImageDraw.Draw(mask).ellipse((0, 0, 119, 119), fill=255)
++    src.putalpha(mask)
++    _BRAND["avatar"] = src
++
++
+ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -> Image.Image:
+     """محتوای یک قاب را روی تصویر پس‌زمینه می‌کشد.
+ 
+@@ -435,6 +458,10 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
+     brand_font = _font(46)
+     bw = _tl(draw, brand, brand_font)
+     _dt(draw, ((w - bw) / 2, layout.brand_y + 60), brand, brand_font, (255, 255, 255))
++    avatar = _BRAND.get("avatar")
++    if avatar is not None:
++        # آواتار کانال کنار نام برند، در پایین قاب
++        img.paste(avatar, (int((w - bw) / 2 - 150), layout.brand_y + 40), avatar)
+     return img
+ 
+ 
+@@ -646,3 +673,20 @@ async def make_karaoke_video(
+         raise MediaError(f"ساخت ویدیوی متحرک شکست خورد: {err[-400:]}")
+     print(f"[video] ویدیوی متحرک در {time.time() - t0:.1f}s ساخته شد ({len(rendered)} قاب رندرشده)")
+     return out
++
++
++async def concat_audio(paths: list[Path], out: Path) -> Path:
++    """چند فایل صوتی را پشت‌سرهم به یک mp3 تبدیل می‌کند (ffmpeg، رایگان)."""
++    ensure_ffmpeg()
++    if not paths:
++        raise MediaError("فایل صوتی برای ترکیب وجود ندارد")
++    args = [FFMPEG, "-y"]
++    for p in paths:
++        args += ["-i", str(p)]
++    flt = "".join(f"[{i}:a]" for i in range(len(paths)))
++    args += ["-filter_complex", f"{flt}concat=n={len(paths)}:v=0:a=1[a]",
++             "-map", "[a]", "-c:a", "libmp3lame", "-b:a", "96k", str(out)]
++    code, _, err = await _run(*args)
++    if code != 0 or not out.exists():
++        raise MediaError(f"ترکیب صداها شکست خورد: {err[-300:]}")
++    return out
+diff --git a/service/app/settings_ui.py b/service/app/settings_ui.py
+index 214e98e..eadeb0c 100644
+--- a/service/app/settings_ui.py
++++ b/service/app/settings_ui.py
+@@ -71,6 +71,10 @@ def kb_main(s: dict[str, Any]) -> dict[str, Any]:
+             _btn(f"🔁 ادیت پست: {'✅' if s.get('edit_updates') else '❌'}", "cfg:toggle:edit_updates"),
+             _btn(f"🚦 {'✅ فعال' if s.get('enabled') else '❌ غیرفعال'}", "cfg:toggle:enabled"),
+         ],
++        [_btn(
++            "🗓 تبدیل: " + ("خلاصه‌ی پرسش" if s.get("convert_mode") == "digest" else "خودکار"),
++            "cfg:conv:toggle",
++        )],
+         [_btn("❌ بستن", "cfg:close")],
+     ]
+     return {"inline_keyboard": rows}
+diff --git a/service/app/store.py b/service/app/store.py
+index 058e14c..a345b69 100644
+--- a/service/app/store.py
++++ b/service/app/store.py
+@@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
+     "daily_limit": 0,
+     "translate": 0,
+     "enabled": 1,
++    "convert_mode": "auto",
+ }
+ 
+ _lock = threading.Lock()
+@@ -61,6 +62,8 @@ def _db() -> sqlite3.Connection:
+               daily_limit INTEGER NOT NULL DEFAULT 0,
+               translate   INTEGER NOT NULL DEFAULT 0,
+               enabled     INTEGER NOT NULL DEFAULT 1,
++              convert_mode TEXT NOT NULL DEFAULT 'auto',
++              added_by    INTEGER,
+               updated_at  TEXT
+             );
+             CREATE TABLE IF NOT EXISTS usage_daily (
+@@ -69,6 +72,29 @@ def _db() -> sqlite3.Connection:
+               count   INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (chat_id, day)
+             );
++            CREATE TABLE IF NOT EXISTS pending_posts (
++              id         INTEGER PRIMARY KEY AUTOINCREMENT,
++              chat_id    INTEGER NOT NULL,
++              message_id INTEGER NOT NULL,
++              text       TEXT,
++              opts       TEXT NOT NULL DEFAULT '{}',
++              status     TEXT NOT NULL DEFAULT 'waiting',
++              created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
++            CREATE TABLE IF NOT EXISTS digests (
++              id         INTEGER PRIMARY KEY AUTOINCREMENT,
++              chat_id    INTEGER NOT NULL,
++              owner_id   INTEGER NOT NULL,
++              message_id INTEGER,
++              ids        TEXT NOT NULL DEFAULT '[]',
++              selected   TEXT NOT NULL DEFAULT '[]',
++              status     TEXT NOT NULL DEFAULT 'open',
++              created_at TEXT NOT NULL DEFAULT (datetime('now'))
++            );
++            CREATE TABLE IF NOT EXISTS kv (
++              k TEXT PRIMARY KEY,
++              v TEXT
++            );
+             CREATE TABLE IF NOT EXISTS renders (
+               chat_id    INTEGER NOT NULL,
+               message_id INTEGER NOT NULL,
+@@ -168,8 +194,8 @@ async def put_settings(
+         row = conn.execute("SELECT 1 FROM channels WHERE chat_id = ?", (chat_id,)).fetchone()
+         if row is None:
+             conn.execute(
+-                "INSERT INTO channels (chat_id, username, title) VALUES (?, ?, ?)",
+-                (chat_id, (meta or {}).get("username"), (meta or {}).get("title")),
++                "INSERT INTO channels (chat_id, username, title, added_by) VALUES (?, ?, ?, ?)",
++                (chat_id, (meta or {}).get("username"), (meta or {}).get("title"), (meta or {}).get("added_by")),
+             )
+         if patch:
+             sets = ", ".join(f"{k} = ?" for k in patch)
+@@ -209,6 +235,178 @@ def _today() -> str:
+     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
+ 
+ 
++# کلید شمارشگر کل سرویس در usage_daily (چون chat_id واقعی هیچ‌وقت منفی نیست)
++GLOBAL_KEY = -1
++
++
++async def _worker_get(path: str) -> Any:
++    r = await _client().get(
++        f"{CFG.worker_api_url}{path}",
++        headers={"x-internal-token": CFG.worker_internal_token},
++    )
++    r.raise_for_status()
++    return r.json()
++
++
++async def _worker_put(path: str, body: dict[str, Any]) -> Any:
++    r = await _client().put(
++        f"{CFG.worker_api_url}{path}",
++        json=body,
++        headers={"x-internal-token": CFG.worker_internal_token},
++    )
++    r.raise_for_status()
++    return r.json()
++
++
++async def get_kv(key: str, default: Any = None) -> Any:
++    """تنظیم زنده‌ی سرویس (سقف‌ها، پیام خصوصی).
++
++    ⚠️ در حالت تولید (Actions) SQLite محلی بین اجراها پاک می‌شود؛ پس
++    مقدار باید در D1 (Worker) ذخیره شود، وگرنه تغییرات /admin از دست می‌رفت.
++    """
++    if PRODUCTION_MODE:
++        try:
++            data = await _worker_get(f"/api/kv/{key}")
++            value = data.get("value")
++            return default if value is None else value
++        except Exception as exc:  # noqa: BLE001
++            print(f"[store] خواندن kv از Worker شکست خورد ({key}): {exc}")
++            return default
++
++    conn = _db()
++    with _lock:
++        row = conn.execute("SELECT v FROM kv WHERE k = ?", (key,)).fetchone()
++    if row is None or row["v"] is None:
++        return default
++    try:
++        return json.loads(row["v"])
++    except (ValueError, TypeError):
++        return default
++
++
++async def set_kv(key: str, value: Any) -> None:
++    if PRODUCTION_MODE:
++        try:
++            await _worker_put(f"/api/kv/{key}", {"value": value})
++            return
++        except Exception as exc:  # noqa: BLE001
++            print(f"[store] نوشتن kv در Worker شکست خورد ({key}): {exc}")
++
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
++            (key, json.dumps(value)),
++        )
++        conn.commit()
++
++
++def _used(conn: sqlite3.Connection, key: int) -> int:
++    row = conn.execute(
++        "SELECT count FROM usage_daily WHERE chat_id = ? AND day = ?", (key, _today())
++    ).fetchone()
++    return int(row["count"]) if row else 0
++
++
++async def bump_listen(chat_id: int) -> None:
++    """شمارنده‌ی کلیک «🔊 بشنو» برای هر کانال/کاربر (تقریبی: خواندن-نوشتن ساده در kv)."""
++    try:
++        n = int(await get_kv(f"listens:{chat_id}", 0) or 0)
++        await set_kv(f"listens:{chat_id}", n + 1)
++    except Exception as exc:  # noqa: BLE001
++        print(f"[store] شمارنده‌ی بشنو ذخیره نشد: {exc}")
++
++
++async def listen_count(chat_id: int) -> int:
++    try:
++        return int(await get_kv(f"listens:{chat_id}", 0) or 0)
++    except Exception:  # noqa: BLE001
++        return 0
++
++
++async def used_today(key: int) -> int:
++    """تعداد تبدیل‌های امروزِ یک کلید (chat_id کاربر/کانال یا GLOBAL_KEY)."""
++    if PRODUCTION_MODE:
++        try:
++            data = await _worker_get(f"/api/usage/{key}")
++            return int(data.get("count", 0))
++        except Exception as exc:  # noqa: BLE001
++            print(f"[store] خواندن مصرف از Worker شکست خورد ({key}): {exc}")
++            return 0
++    conn = _db()
++    with _lock:
++        return _used(conn, key)
++
++
++async def reserve(pairs: list[tuple[int, int]]) -> int | None:
++    """بررسی سهمیه‌ها قبل از شروع کار.
++
++    برمی‌گرداند: None = جا هست؛ اندیس اولین سقفِ پر (۰ = کاربر/کانال، ۱ = کل سرویس).
++    سقف ۰ یعنی نامحدود.
++
++    ⚠️ در حالت تولید مصرف فقط بعد از موفقیت (از طریق reportJob در Worker) ثبت
++    می‌شود، پس سقف نرم است: چند پیامِ هم‌زمان ممکن است کمی از سقف رد شوند.
++    برای سهمیه‌های سخت‌گیرانه باید رزرو در Worker/Durable Object انجام شود.
++    """
++    if PRODUCTION_MODE:
++        for i, (key, limit) in enumerate(pairs):
++            if limit and limit > 0 and await used_today(key) >= limit:
++                return i
++        return None
++
++    conn = _db()
++    with _lock:
++        for i, (key, limit) in enumerate(pairs):
++            if limit and limit > 0 and _used(conn, key) >= limit:
++                return i
++        for key, limit in pairs:
++            if not (limit and limit > 0):
++                continue
++            if _used(conn, key):
++                conn.execute(
++                    "UPDATE usage_daily SET count = count + 1 WHERE chat_id = ? AND day = ?",
++                    (key, _today()),
++                )
++            else:
++                conn.execute(
++                    "INSERT INTO usage_daily (chat_id, day, count) VALUES (?, ?, 1)",
++                    (key, _today()),
++                )
++        conn.commit()
++    return None
++
++
++async def admin_overview() -> dict[str, Any]:
++    """خلاصه‌ی سرویس برای پنل ادمین.
++
++    در حالت تولید، شمارش کانال/کاربر در D1 است و از اینجا در دسترس نیست؛
++    مقدارهای ناموجود None برمی‌گردند.
++    """
++    global_today = await used_today(GLOBAL_KEY)
++    if PRODUCTION_MODE:
++        return {"global_today": global_today, "channels": None,
++                "jobs_total": None, "jobs_failed": None, "users_today": None}
++
++    conn = _db()
++    with _lock:
++        channels = conn.execute("SELECT COUNT(*) c FROM channels").fetchone()["c"]
++        jobs_total = conn.execute("SELECT COUNT(*) c FROM jobs").fetchone()["c"]
++        jobs_failed = conn.execute(
++            "SELECT COUNT(*) c FROM jobs WHERE status = 'failed'"
++        ).fetchone()["c"]
++        users_today = conn.execute(
++            "SELECT COUNT(*) c FROM usage_daily WHERE day = ? AND chat_id > 0",
++            (_today(),),
++        ).fetchone()["c"]
++    return {
++        "channels": int(channels),
++        "jobs_total": int(jobs_total),
++        "jobs_failed": int(jobs_failed),
++        "users_today": int(users_today),
++        "global_today": global_today,
++    }
++
++
+ def quota_ok(chat_id: int, limit: int) -> bool:
+     """سقف روزانه تبدیل هر کانال. limit=0 یعنی نامحدود."""
+     if not limit or limit <= 0:
+@@ -368,3 +566,179 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
+ async def close() -> None:
+     if _http is not None:
+         await _http.aclose()
++
++
++# ─────────────────────────────────────────────────────────────
++# ۳) صف پست‌های منتظر تصمیم و خلاصه‌ی پرسش (حالت convert_mode = digest)
++# ─────────────────────────────────────────────────────────────
++
++async def _api(method: str, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None) -> Any:
++    r = await _client().request(
++        method,
++        f"{CFG.worker_api_url}{path}",
++        json=body,
++        params=params,
++        headers={"x-internal-token": CFG.worker_internal_token},
++    )
++    r.raise_for_status()
++    return r.json()
++
++
++def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
++    if row is None:
++        return None
++    d = {k: row[k] for k in row.keys()}
++    for key in ("ids", "selected", "opts"):
++        if key in d and isinstance(d[key], str):
++            try:
++                d[key] = json.loads(d[key])
++            except ValueError:
++                d[key] = [] if key != "opts" else {}
++    return d
++
++
++async def queue_add(chat_id: int, message_id: int, text: str, opts: dict[str, Any]) -> None:
++    if PRODUCTION_MODE:
++        await _api("POST", "/api/pending", {"chat_id": chat_id, "message_id": message_id, "text": text, "opts": opts})
++        return
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "INSERT INTO pending_posts (chat_id, message_id, text, opts) VALUES (?, ?, ?, ?)",
++            (chat_id, message_id, text, json.dumps(opts)),
++        )
++        conn.commit()
++
++
++async def queue_list(chat_id: int, status: str = "waiting") -> list[dict[str, Any]]:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/pending", params={"status": status, "chat": chat_id})
++        return [_row_dict(i) for i in data.get("items", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute(
++            "SELECT * FROM pending_posts WHERE chat_id = ? AND status = ? ORDER BY id", (chat_id, status)
++        ).fetchall()
++    return [_row(r) for r in rows]  # type: ignore[misc]
++
++
++async def queue_chats(status: str = "waiting") -> list[int]:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/pending/chats", params={"status": status})
++        return [int(c) for c in data.get("chats", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute("SELECT DISTINCT chat_id FROM pending_posts WHERE status = ?", (status,)).fetchall()
++    return [int(r["chat_id"]) for r in rows]
++
++
++async def queue_get(pid: int) -> dict[str, Any] | None:
++    if PRODUCTION_MODE:
++        data = await _api("GET", f"/api/pending/{pid}")
++        return _row_dict(data.get("item")) if data.get("item") else None
++    conn = _db()
++    with _lock:
++        return _row(conn.execute("SELECT * FROM pending_posts WHERE id = ?", (pid,)).fetchone())
++
++
++async def queue_set(pid: int, status: str) -> None:
++    """وضعیت پست را عوض می‌کند؛ برای وضعیت نهایی متن هم پاک می‌شود."""
++    if PRODUCTION_MODE:
++        await _api("PUT", f"/api/pending/{pid}", {"status": status})
++        return
++    conn = _db()
++    with _lock:
++        if status in ("done", "dropped"):
++            conn.execute("UPDATE pending_posts SET status = ?, text = NULL WHERE id = ?", (status, pid))
++        else:
++            conn.execute("UPDATE pending_posts SET status = ? WHERE id = ?", (status, pid))
++        conn.commit()
++
++
++async def queue_expire(minutes: int) -> None:
++    if PRODUCTION_MODE:
++        await _api("POST", "/api/pending/expire", params={"min": minutes})
++        return
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "UPDATE pending_posts SET status = 'dropped', text = NULL WHERE status = 'waiting' "
++            "AND created_at < datetime('now', ?)",
++            (f"-{minutes} minutes",),
++        )
++        conn.commit()
++
++
++async def digest_create(chat_id: int, owner_id: int, ids: list[int]) -> int | None:
++    if PRODUCTION_MODE:
++        data = await _api("POST", "/api/digests", {"chat_id": chat_id, "owner_id": owner_id, "ids": ids})
++        return data.get("id")
++    conn = _db()
++    with _lock:
++        cur = conn.execute(
++            "INSERT INTO digests (chat_id, owner_id, ids) VALUES (?, ?, ?)",
++            (chat_id, owner_id, json.dumps(ids)),
++        )
++        conn.commit()
++        return int(cur.lastrowid or 0) or None
++
++
++async def digest_get(did: int) -> dict[str, Any] | None:
++    if PRODUCTION_MODE:
++        data = await _api("GET", f"/api/digests/{did}")
++        return _row_dict(data.get("item")) if data.get("item") else None
++    conn = _db()
++    with _lock:
++        return _row(conn.execute("SELECT * FROM digests WHERE id = ?", (did,)).fetchone())
++
++
++async def digest_list(status: str = "open") -> list[dict[str, Any]]:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/digests", params={"status": status})
++        return [_row_dict(i) for i in data.get("items", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute("SELECT * FROM digests WHERE status = ? ORDER BY id", (status,)).fetchall()
++    return [_row(r) for r in rows]  # type: ignore[misc]
++
++
++async def digest_last_at(chat_id: int) -> str | None:
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/digests/last", params={"chat": chat_id})
++        return data.get("created_at")
++    conn = _db()
++    with _lock:
++        row = conn.execute(
++            "SELECT created_at FROM digests WHERE chat_id = ? ORDER BY id DESC LIMIT 1", (chat_id,)
++        ).fetchone()
++    return row["created_at"] if row else None
++
++
++async def digest_update(did: int, **fields: Any) -> None:
++    if PRODUCTION_MODE:
++        await _api("PUT", f"/api/digests/{did}", fields)
++        return
++    conn = _db()
++    with _lock:
++        for key, value in fields.items():
++            if key in ("status", "message_id"):
++                conn.execute(f"UPDATE digests SET {key} = ? WHERE id = ?", (value, did))
++            elif key == "selected":
++                conn.execute("UPDATE digests SET selected = ? WHERE id = ?", (json.dumps(value), did))
++        conn.commit()
++
++
++def _row_dict(d: dict[str, Any] | None) -> dict[str, Any]:
++    d = dict(d or {})
++    for key in ("ids", "selected"):
++        if isinstance(d.get(key), str):
++            try:
++                d[key] = json.loads(d[key])
++            except ValueError:
++                d[key] = []
++    if isinstance(d.get("opts"), str):
++        try:
++            d["opts"] = json.loads(d["opts"])
++        except ValueError:
++            d["opts"] = {}
++    return d
+diff --git a/service/app/subtitles.py b/service/app/subtitles.py
+new file mode 100644
+index 0000000..f0b093b
+--- /dev/null
++++ b/service/app/subtitles.py
+@@ -0,0 +1,42 @@
++"""ساخت زیرنویس SRT از زمان‌بندی کلمه‌ها (رایگان — فقط محاسبه)."""
++
++from __future__ import annotations
++
++
++def _ts(seconds: float) -> str:
++    ms = int(round(max(seconds, 0.0) * 1000))
++    h, ms = divmod(ms, 3_600_000)
++    m, ms = divmod(ms, 60_000)
++    s, ms = divmod(ms, 1000)
++    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
++
++
++def cues(words: list[dict], max_words: int = 7, max_secs: float = 4.0) -> list[tuple[float, float, str]]:
++    """کلمه‌ها را به بلوک‌های کوتاه زیرنویس تبدیل می‌کند."""
++    out: list[tuple[float, float, str]] = []
++    bucket: list[dict] = []
++    for w in words:
++        token = str(w.get("text", "")).strip()
++        if not token:
++            continue
++        bucket.append({**w, "text": token})
++        span = float(bucket[-1].get("end", 0.0)) - float(bucket[0].get("start", 0.0))
++        if len(bucket) >= max_words or span >= max_secs:
++            out.append(_flush(bucket))
++            bucket = []
++    if bucket:
++        out.append(_flush(bucket))
++    return out
++
++
++def _flush(bucket: list[dict]) -> tuple[float, float, str]:
++    start = float(bucket[0].get("start", 0.0))
++    end = float(bucket[-1].get("end", start + 0.5))
++    return start, max(end, start + 0.3), " ".join(str(b["text"]) for b in bucket)
++
++
++def to_srt(words: list[dict]) -> str:
++    parts = []
++    for i, (start, end, text) in enumerate(cues(words), start=1):
++        parts.append(f"{i}\n{_ts(start)} --> {_ts(end)}\n{text}\n")
++    return "\n".join(parts)
+diff --git a/service/app/textprep.py b/service/app/textprep.py
+index 07c877a..d36c4e1 100644
+--- a/service/app/textprep.py
++++ b/service/app/textprep.py
+@@ -196,3 +196,97 @@ def post_link(chat: dict, message_id: int | None) -> str | None:
+     if str(chat.get("type", "")).startswith("channel") and cid:
+         return f"https://t.me/c/{cid}/{message_id}"
+     return None
++
++
++# ── هشتگ‌های کنترلی هر پست ───────────────────────────────────
++# مثال: «#بی‌صدا» → پست تبدیل نمی‌شود · «#ویدیو #فریدبم» → ویدیو با صدای فرید بم
++# این هشتگ‌ها قبل از خواندن از متن حذف می‌شوند تا گوینده آن‌ها را نخواند.
++_ZWNJ = "\u200c"
++_TAG_RE = re.compile(r"#[^\s#]+")
++
++_SKIP_TAGS = {"بیصدا", "nosound"}
++_TRANSLATE_TAGS = {"انگلیسی", "english", "ترجمه"}
++_LISTEN_TAGS = {"بشنو", "listen"}
++_DIALOG_TAGS = {"گفتگو", "دیالوگ", "dialog"}
++_NOALT_TAGS = {"بدونتوضیح", "noalt"}
++_EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
++_MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
++_VOICE_TAGS = {
++    "فرید": "fa-farid",
++    "فریدشمرده": "fa-farid-slow",
++    "فریدبم": "fa-farid-deep",
++    "دیلرا": "fa-dilara",
++    "دیلراشمرده": "fa-dilara-slow",
++    "دیلرابم": "fa-dilara-deep",
++    "دیلراپرانرژی": "fa-dilara-bright",
++}
++
++
++def _tag_key(tag: str) -> str:
++    return tag.lstrip("#").replace(_ZWNJ, "").replace(" ", "").lower()
++
++
++def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
++    """هشتگ‌های کنترلی را جدا می‌کند.
++
++    برمی‌گرداند: (متن بدون هشتگ‌های کنترلی، تنظیمات موقتِ این پست)
++    کلیدهای تنظیمات: skip (bool)، export (bool)، mode، voice_id (فقط اگر هشتگ آمده باشد).
++    """
++    opts: dict[str, Any] = {}
++    kept_any = False
++
++    def _repl(m: re.Match) -> str:
++        nonlocal kept_any
++        key = _tag_key(m.group(0))
++        if key in _SKIP_TAGS:
++            opts["skip"] = True
++            return ""
++        if key in _EXPORT_TAGS:
++            opts["export"] = True
++            return ""
++        if key in _TRANSLATE_TAGS:
++            opts["translate"] = True
++            return ""
++        if key in _LISTEN_TAGS:
++            opts["listen"] = True
++            return ""
++        if key in _DIALOG_TAGS:
++            opts["dialog"] = True
++            return ""
++        if key in _NOALT_TAGS:
++            opts["no_alt"] = True
++            return ""
++        if key in _MODE_TAGS:
++            opts["mode"] = _MODE_TAGS[key]
++            return ""
++        if key in _VOICE_TAGS:
++            opts["voice_id"] = _VOICE_TAGS[key]
++            return ""
++        return m.group(0)
++
++    cleaned = _TAG_RE.sub(_repl, text or "")
++    cleaned = re.sub(r"[ \t]{2,}", " ", cleaned)
++    cleaned = "\n".join(line.strip() for line in cleaned.split("\n")).strip()
++    return cleaned, opts
++
++
++_SPEAKER_RE = re.compile(r"^\s*([^\n:：]{1,24})\s*[:：]\s*(.+)$")
++
++
++def split_dialog(text: str) -> list[tuple[str, str]]:
++    """«نام: متن» در هر خط → [(گوینده، متن)]. خطوط بی‌نام به گوینده‌ی قبلی می‌چسبند.
++
++    اگر کمتر از دو گوینده پیدا شود، فهرست خالی برمی‌گرداند (گفتگو نیست).
++    """
++    segments: list[tuple[str, str]] = []
++    for raw in (text or "").split("\n"):
++        if not raw.strip():
++            continue
++        m = _SPEAKER_RE.match(raw)
++        if m:
++            segments.append((m.group(1).strip(), m.group(2).strip()))
++        elif segments:
++            who, prev = segments[-1]
++            segments[-1] = (who, f"{prev} {raw.strip()}")
++    speakers = {who for who, _ in segments}
++    return segments if len(speakers) >= 2 else []
+diff --git a/service/app/tg.py b/service/app/tg.py
+index c68214d..a0f3288 100644
+--- a/service/app/tg.py
++++ b/service/app/tg.py
+@@ -102,6 +102,26 @@ class Telegram:
+                 return await self.call("sendVoice", **payload)
+             raise
+ 
++    async def send_document(
++        self,
++        chat_id: int,
++        path: Path,
++        caption: str | None = None,
++        reply_to: int | None = None,
++    ) -> dict[str, Any]:
++        payload: dict[str, Any] = {"chat_id": chat_id, "_files": {"document": path}}
++        if caption:
++            payload["caption"] = caption[:1024]
++        if reply_to:
++            payload["reply_parameters"] = {"message_id": reply_to, "allow_sending_without_reply": True}
++        try:
++            return await self.call("sendDocument", **payload)
++        except TelegramError as exc:
++            if reply_to and "reply" in str(exc).lower():
++                payload.pop("reply_parameters", None)
++                return await self.call("sendDocument", **payload)
++            raise
++
+     async def send_video(
+         self,
+         chat_id: int,
+@@ -163,6 +183,38 @@ class Telegram:
+     async def me(self) -> dict[str, Any]:
+         return await self.call("getMe")
+ 
++    async def download(self, file_id: str) -> bytes | None:
++        """دانلود یک فایل تلگرام (عکس پست، آواتار کانال) با Bot API رایگان."""
++        try:
++            info = await self.call("getFile", file_id=file_id)
++            path = info.get("file_path")
++            if not path:
++                return None
++            r = await self._client.get(f"https://api.telegram.org/file/bot{self.token}/{path}")
++            r.raise_for_status()
++            return r.content
++        except Exception as exc:  # noqa: BLE001
++            print(f"[tg] دانلود فایل شکست خورد: {exc}")
++            return None
++
++    async def channel_avatar(self, chat_id: int) -> bytes | None:
++        """آواتار کوچک کانال/گروه (اگر ربات دسترسی دیدن آن را داشته باشد)."""
++        try:
++            chat = await self.call("getChat", chat_id=chat_id)
++            photo = chat.get("photo") or {}
++            file_id = photo.get("small_file_id") or photo.get("big_file_id")
++            return await self.download(file_id) if file_id else None
++        except Exception as exc:  # noqa: BLE001
++            print(f"[tg] آواتار کانال گرفته نشد: {exc}")
++            return None
++
++    async def member(self, chat_id: int, user_id: int) -> dict[str, Any]:
++        """وضعیت و دسترسی‌های یک کاربر در چت (مثلاً خود ربات)."""
++        try:
++            return await self.call("getChatMember", chat_id=chat_id, user_id=user_id)
++        except TelegramError:
++            return {}
++
+     async def chat_admins(self, chat_id: int) -> set[int]:
+         """آیدی ادمین‌های کانال/گروه (برای کنترل دسترسی دکمه‌ها)."""
+         try:
+diff --git a/worker/schema.sql b/worker/schema.sql
+index 28570af..ed6eb76 100644
+--- a/worker/schema.sql
++++ b/worker/schema.sql
+@@ -51,3 +51,35 @@ CREATE TABLE IF NOT EXISTS usage_daily (
+   count   INTEGER NOT NULL DEFAULT 0,
+   PRIMARY KEY (chat_id, day)
+ );
++
++-- حالت «خلاصه‌ی پرسش»: پست‌های جدیدِ منتظرِ تصمیم مالک
++-- (هر متن فقط تا ۳ ساعت نگه داشته می‌شود و بعد پاک می‌شود)
++ALTER TABLE channels ADD COLUMN convert_mode TEXT NOT NULL DEFAULT 'auto';
++
++CREATE TABLE IF NOT EXISTS pending_posts (
++  id          INTEGER PRIMARY KEY AUTOINCREMENT,
++  chat_id     INTEGER NOT NULL,
++  message_id  INTEGER NOT NULL,
++  text        TEXT,
++  opts        TEXT NOT NULL DEFAULT '{}',
++  status      TEXT NOT NULL DEFAULT 'waiting',   -- waiting | done | dropped
++  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
++);
++CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_posts(status, chat_id);
++
++CREATE TABLE IF NOT EXISTS digests (
++  id          INTEGER PRIMARY KEY AUTOINCREMENT,
++  chat_id     INTEGER NOT NULL,
++  owner_id    INTEGER NOT NULL,
++  message_id  INTEGER,                            -- پیام خصوصی خلاصه در چت مالک
++  ids         TEXT NOT NULL DEFAULT '[]',         -- شناسه‌ی پست‌های منتظر
++  selected    TEXT NOT NULL DEFAULT '[]',         -- انتخاب فعلی مالک
++  status      TEXT NOT NULL DEFAULT 'open',       -- open | done | expired
++  created_at  TEXT NOT NULL DEFAULT (datetime('now'))
++);
++
++-- تنظیمات زنده‌ی سرویس (سقف‌ها، پیام خصوصی) — از پنل /admin تغییر می‌کند
++CREATE TABLE IF NOT EXISTS kv (
++  k TEXT PRIMARY KEY,
++  v TEXT NOT NULL
++);
+diff --git a/worker/src/env.ts b/worker/src/env.ts
+index 3f12b79..55656d1 100644
+--- a/worker/src/env.ts
++++ b/worker/src/env.ts
+@@ -17,11 +17,13 @@ export interface Env {
+   TELEGRAM_WEBHOOK_SECRET?: string;
+   /** توکن مشترک Worker ↔ سرویس پایتون (secret) */
+   INTERNAL_TOKEN?: string;
++  /** کلید امضای فید RSS و صفحه‌ی پخش (secret؛ همان مقدار در GitHub Secrets) */
++  RSS_SECRET?: string;
+ }
+ 
+ /** پیامی که Worker برای سرویس پایتون می‌فرستد */
+ export interface JobPayload {
+-  kind: "post" | "callback";
++  kind: "post" | "callback" | "setup";
+   /** برای callback: شناسه‌ی پاسخ به تلگرام */
+   callback_id?: string;
+   /** فرستنده/کلیک‌کننده */
+@@ -33,6 +35,8 @@ export interface JobPayload {
+     username?: string;
+   };
+   message_id?: number;
++  /** file_id بزرگ‌ترین نسخه‌ی عکس پست (برای توضیح تصویر و برندسازی) */
++  photo_file_id?: string;
+   text?: string;
+   entities?: TelegramEntity[];
+   /** آیا این آپدیت، ویرایش پست قبلی است؟ */
+@@ -63,7 +67,7 @@ export interface ChannelPost {
+   caption?: string;
+   entities?: TelegramEntity[];
+   caption_entities?: TelegramEntity[];
+-  photo?: unknown;
++  photo?: { file_id: string }[];
+   video?: unknown;
+   document?: unknown;
+ }
+diff --git a/worker/src/index.ts b/worker/src/index.ts
+index a6736af..214350d 100644
+--- a/worker/src/index.ts
++++ b/worker/src/index.ts
+@@ -1,3 +1,4 @@
++import { handlePublic } from "./public";
+ import type { Env, JobPayload, Update } from "./env";
+ import { getChannel, upsertChannel, reportJob } from "./settings";
+ import { bodyOf, looksLikeCommand } from "./telegram";
+@@ -97,6 +98,7 @@ async function onWebhook(request: Request, env: Env): Promise<Response> {
+       from: post.from,
+       message_id: post.message_id,
+       text,
++      photo_file_id: post.photo?.length ? post.photo[post.photo.length - 1].file_id : undefined,
+       entities: post.entities ?? post.caption_entities ?? [],
+       settings: settings as unknown as Record<string, unknown>,
+     };
+@@ -104,6 +106,25 @@ async function onWebhook(request: Request, env: Env): Promise<Response> {
+     return json({ ok: true, queued: "post" });
+   }
+ 
++  // ── بات به کانال/گروه اضافه یا ادمین شد → چک‌لیست راه‌اندازی برای مالک ──
++  const mcm = (update as { my_chat_member?: { chat: { id: number; type: string; title?: string }; from: { id: number }; new_chat_member: { status: string } } }).my_chat_member;
++  if (mcm) {
++    if (["administrator", "member"].includes(mcm.new_chat_member.status)) {
++      const payload: JobPayload = {
++        kind: "setup",
++        chat: mcm.chat,
++        from: mcm.from,
++        message_id: undefined,
++        text: "",
++        entities: [],
++        settings: {},
++      };
++      await env.JOBS.send(payload);
++      return json({ ok: true, queued: "setup" });
++    }
++    return json({ ok: true, skipped: "membership_left" });
++  }
++
+   // ── پیام خصوصی به ربات (راهنما و پشتیبانی) ──
+   const msg = update.message;
+   if (msg && msg.chat.type === "private") {
+@@ -154,6 +175,10 @@ export default {
+         return json({ ok: true, service: "voicify-worker" });
+       }
+ 
++      // ── مسیرهای عمومی: صدا، فید RSS، صفحه‌ی پخش ──
++      const pub = await handlePublic(request, env, url);
++      if (pub) return pub;
++
+       // ── وب‌هوک تلگرام ──
+       if (request.method === "POST" && url.pathname === "/telegram/webhook") {
+         return await onWebhook(request, env);
+@@ -167,6 +192,186 @@ export default {
+           return json({ ok: true });
+         }
+ 
++        // ── صف پست‌ها و خلاصه‌ی پرسش (حالت convert_mode = digest) ──
++        if (url.pathname === "/api/pending" && request.method === "POST") {
++          const b = (await request.json()) as { chat_id: number; message_id: number; text: string; opts?: unknown };
++          const r = await env.DB.prepare(
++            "INSERT INTO pending_posts (chat_id, message_id, text, opts) VALUES (?, ?, ?, ?) RETURNING id"
++          )
++            .bind(b.chat_id, b.message_id, b.text, JSON.stringify(b.opts ?? {}))
++            .first<{ id: number }>();
++          return json({ ok: true, id: r?.id ?? null });
++        }
++        if (url.pathname === "/api/pending/chats" && request.method === "GET") {
++          const status = url.searchParams.get("status") ?? "waiting";
++          const rows = await env.DB.prepare("SELECT DISTINCT chat_id FROM pending_posts WHERE status = ?")
++            .bind(status)
++            .all<{ chat_id: number }>();
++          return json({ chats: (rows.results ?? []).map((r) => r.chat_id) });
++        }
++        if (url.pathname === "/api/pending/expire" && request.method === "POST") {
++          const minutes = Number(url.searchParams.get("min") ?? "180");
++          await env.DB.prepare(
++            "UPDATE pending_posts SET status = 'dropped', text = NULL WHERE status = 'waiting' AND created_at < datetime('now', ?)"
++          )
++            .bind(`-${minutes} minutes`)
++            .run();
++          return json({ ok: true });
++        }
++        const pm = url.pathname.match(/^\/api\/pending\/(\d+)$/);
++        if (pm) {
++          const id = Number(pm[1]);
++          if (request.method === "GET") {
++            const row = await env.DB.prepare(
++              "SELECT id, chat_id, message_id, text, opts, status FROM pending_posts WHERE id = ?"
++            )
++              .bind(id)
++              .first();
++            return json({ item: row ?? null });
++          }
++          if (request.method === "PUT") {
++            const b = (await request.json()) as { status: string };
++            const final = b.status === "done" || b.status === "dropped";
++            await env.DB.prepare(
++              `UPDATE pending_posts SET status = ?${final ? ", text = NULL" : ""} WHERE id = ?`
++            )
++              .bind(b.status, id)
++              .run();
++            return json({ ok: true });
++          }
++        }
++        if (url.pathname === "/api/pending" && request.method === "GET") {
++          const status = url.searchParams.get("status") ?? "waiting";
++          const chat = Number(url.searchParams.get("chat") ?? "0");
++          const rows = await env.DB.prepare(
++            "SELECT id, chat_id, message_id, text, opts, status, created_at FROM pending_posts WHERE status = ? AND chat_id = ? ORDER BY id"
++          )
++            .bind(status, chat)
++            .all();
++          return json({ items: rows.results ?? [] });
++        }
++
++        if (url.pathname === "/api/digests" && request.method === "POST") {
++          const b = (await request.json()) as { chat_id: number; owner_id: number; ids: number[] };
++          const r = await env.DB.prepare(
++            "INSERT INTO digests (chat_id, owner_id, ids) VALUES (?, ?, ?) RETURNING id"
++          )
++            .bind(b.chat_id, b.owner_id, JSON.stringify(b.ids))
++            .first<{ id: number }>();
++          return json({ ok: true, id: r?.id ?? null });
++        }
++        if (url.pathname === "/api/digests" && request.method === "GET") {
++          const status = url.searchParams.get("status") ?? "open";
++          const rows = await env.DB.prepare("SELECT * FROM digests WHERE status = ? ORDER BY id")
++            .bind(status)
++            .all();
++          return json({ items: rows.results ?? [] });
++        }
++        if (url.pathname === "/api/digests/last" && request.method === "GET") {
++          const chat = Number(url.searchParams.get("chat") ?? "0");
++          const row = await env.DB.prepare(
++            "SELECT created_at FROM digests WHERE chat_id = ? ORDER BY id DESC LIMIT 1"
++          )
++            .bind(chat)
++            .first<{ created_at: string }>();
++          return json({ created_at: row?.created_at ?? null });
++        }
++        const dm = url.pathname.match(/^\/api\/digests\/(\d+)$/);
++        if (dm) {
++          const id = Number(dm[1]);
++          if (request.method === "GET") {
++            const row = await env.DB.prepare("SELECT * FROM digests WHERE id = ?").bind(id).first();
++            return json({ item: row ?? null });
++          }
++          if (request.method === "PUT") {
++            const b = (await request.json()) as {
++              status?: string;
++              message_id?: number;
++              selected?: number[];
++            };
++            const sets: string[] = [];
++            const binds: unknown[] = [];
++            if (b.status !== undefined) { sets.push("status = ?"); binds.push(b.status); }
++            if (b.message_id !== undefined) { sets.push("message_id = ?"); binds.push(b.message_id); }
++            if (b.selected !== undefined) { sets.push("selected = ?"); binds.push(JSON.stringify(b.selected)); }
++            if (sets.length) {
++              await env.DB.prepare(`UPDATE digests SET ${sets.join(", ")} WHERE id = ?`)
++                .bind(...binds, id)
++                .run();
++            }
++            return json({ ok: true });
++          }
++        }
++
++        // تنظیمات زنده (مثلاً سقف‌ها و پیام خصوصی از پنل /admin)
++        const kvm = url.pathname.match(/^\/api\/kv\/([\w-]{1,64})$/);
++        if (kvm) {
++          const key = kvm[1];
++          if (request.method === "GET") {
++            const row = await env.DB.prepare("SELECT v FROM kv WHERE k = ?")
++              .bind(key)
++              .first<{ v: string }>();
++            return json({ value: row ? JSON.parse(row.v) : null });
++          }
++          if (request.method === "PUT" || request.method === "POST") {
++            const body = (await request.json()) as { value: unknown };
++            const v = JSON.stringify(body.value ?? null);
++            await env.DB.prepare(
++              `INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v`
++            )
++              .bind(key, v)
++              .run();
++            return json({ ok: true, value: body.value ?? null });
++          }
++        }
++
++        // مصرف امروز یک کلید (chat_id کاربر/کانال، یا -1 برای کل سرویس)
++        const um = url.pathname.match(/^\/api\/usage\/(-?\d+)$/);
++        if (um && request.method === "GET") {
++          const day = new Date().toISOString().slice(0, 10);
++          const row = await env.DB.prepare(
++            "SELECT count FROM usage_daily WHERE chat_id = ? AND day = ?"
++          )
++            .bind(Number(um[1]), day)
++            .first<{ count: number }>();
++          return json({ count: row?.count ?? 0 });
++        }
++
++        // آمار: مجموع، روزانه، و آخرین تبدیل‌ها (-1 یا 0 = کل سرویس)
++        if (url.pathname === "/api/stats" && request.method === "GET") {
++          const chat = Number(url.searchParams.get("chat") ?? "0");
++          const days = Math.min(90, Math.max(1, Number(url.searchParams.get("days") ?? "14")));
++          const where = chat > 0 ? "WHERE chat_id = ?" : "";
++          const bind = chat > 0 ? [chat] : [];
++          const totals = await env.DB.prepare(
++            `SELECT COUNT(*) AS total,
++                    COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
++                    COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed
++             FROM jobs ${where}`
++          )
++            .bind(...bind)
++            .first();
++          const daily = await env.DB.prepare(
++            `SELECT day, count FROM usage_daily ${chat > 0 ? "WHERE chat_id = ?" : "WHERE chat_id = -1"}
++             ORDER BY day DESC LIMIT ?`
++          )
++            .bind(...(chat > 0 ? [chat, days] : [days]))
++            .all();
++          const recent = await env.DB.prepare(
++            `SELECT status, mode, engine, chars, seconds, error, message_id, created_at, finished_at
++             FROM jobs ${where} ORDER BY created_at DESC LIMIT 12`
++          )
++            .bind(...bind)
++            .all();
++          return json({
++            ok: true,
++            chat,
++            totals,
++            daily: daily.results ?? [],
++            recent: recent.results ?? [],
++          });
++        }
++
+         const m = url.pathname.match(/^\/api\/channels\/(-?\d+)$/);
+         if (m) {
+           const chatId = Number(m[1]);
+diff --git a/worker/src/public.ts b/worker/src/public.ts
+new file mode 100644
+index 0000000..a7b39d9
+--- /dev/null
++++ b/worker/src/public.ts
+@@ -0,0 +1,105 @@
++/**
++ * مسیرهای عمومی (بدون INTERNAL_TOKEN) — رایگان و بدون میزبان جدا:
++ *   /audio/<file_id>        پروکسی صدای پست‌های ارسال‌شده (فقط file_idهایی که خود ربات فرستاده)
++ *   /rss/<chat>.xml?t=...   فید پادکست صوتی هر کانال (امضاشده)
++ *   /player/<chat>?t=...    صفحه‌ی پخش‌کننده‌ی صداها با کنترل سرعت (امضاشده)
++ *
++ * توکن ربات هیچ‌وقت به مرورگر نمی‌رسد: Worker فایل را از تلگرام می‌گیرد و استریم می‌کند.
++ */
++import type { Env } from "./env";
++
++const enc = new TextEncoder();
++
++/** توکن امضاشده‌ی یک کانال (۳۲ نویسه‌ی hex از HMAC-SHA256) */
++export async function tokenFor(secret: string, chatId: number): Promise<string> {
++  const key = await crypto.subtle.importKey("raw", enc.encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
++  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(String(chatId)));
++  return [...new Uint8Array(sig)].slice(0, 16).map((b) => b.toString(16).padStart(2, "0")).join("");
++}
++
++async function authorized(env: Env, chatId: number, token: string | null): Promise<boolean> {
++  if (!env.RSS_SECRET || !token) return false;
++  return token === (await tokenFor(env.RSS_SECRET, chatId));
++}
++
++function xml(s: string): string {
++  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
++}
++
++async function streamAudio(env: Env, fileId: string): Promise<Response> {
++  const known = await env.DB.prepare("SELECT 1 AS x FROM jobs WHERE voice_file_id = ? LIMIT 1")
++    .bind(fileId)
++    .first();
++  if (!known || !env.TELEGRAM_BOT_TOKEN) return new Response("not found", { status: 404 });
++
++  const info = await fetch(
++    `https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/getFile?file_id=${encodeURIComponent(fileId)}`
++  ).then((r) => r.json<{ ok: boolean; result?: { file_path?: string } }>());
++  const path = info.result?.file_path;
++  if (!info.ok || !path) return new Response("gone", { status: 410 });
++
++  const file = await fetch(`https://api.telegram.org/file/bot${env.TELEGRAM_BOT_TOKEN}/${path}`);
++  return new Response(file.body, {
++    status: file.status,
++    headers: { "content-type": "audio/ogg", "cache-control": "public, max-age=3600" },
++  });
++}
++
++async function voiceRows(env: Env, chat: number) {
++  const rows = await env.DB.prepare(
++    `SELECT voice_file_id, created_at FROM jobs
++     WHERE chat_id = ? AND voice_file_id IS NOT NULL AND status = 'done'
++     ORDER BY created_at DESC LIMIT 50`
++  )
++    .bind(chat)
++    .all<{ voice_file_id: string; created_at: string }>();
++  return rows.results ?? [];
++}
++
++async function feed(env: Env, url: URL, chat: number): Promise<Response> {
++  if (!(await authorized(env, chat, url.searchParams.get("t")))) return new Response("forbidden", { status: 403 });
++  const items = (await voiceRows(env, chat))
++    .map((r) => {
++      const pub = new Date(r.created_at.replace(" ", "T") + "Z").toUTCString();
++      return `<item><title>${xml(r.created_at)}</title><guid isPermaLink="false">${xml(r.voice_file_id)}</guid>` +
++        `<pubDate>${pub}</pubDate><enclosure url="${xml(url.origin)}/audio/${xml(r.voice_file_id)}" type="audio/ogg"/></item>`;
++    })
++    .join("");
++  const body = `<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel>` +
++    `<title>Voicify — کانال ${chat}</title><description>پست‌های صوتی کانال</description>` +
++    `<link>${xml(url.origin)}</link>${items}</channel></rss>`;
++  return new Response(body, { headers: { "content-type": "application/rss+xml; charset=utf-8" } });
++}
++
++async function player(env: Env, url: URL, chat: number): Promise<Response> {
++  const token = url.searchParams.get("t");
++  if (!(await authorized(env, chat, token))) return new Response("forbidden", { status: 403 });
++  const rows = await voiceRows(env, chat);
++  const list = rows
++    .map((r) => `<li><span>${xml(r.created_at)}</span><audio controls preload="none" src="/audio/${xml(r.voice_file_id)}"></audio></li>`)
++    .join("");
++  const html = `<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8">
++<meta name="viewport" content="width=device-width,initial-scale=1"><title>Voicify — پخش</title>
++<style>body{font-family:system-ui,sans-serif;background:#14162b;color:#eee;margin:0;padding:16px}
++h1{font-size:20px}li{list-style:none;background:#1f2243;border-radius:12px;padding:12px;margin:10px 0;display:flex;flex-direction:column;gap:8px}
++audio{width:100%}span{font-size:13px;opacity:.8}.speed{margin:8px 0}</style></head><body>
++<h1>🎙️ Voicify — پست‌های صوتی</h1>
++<div class="speed">سرعت پخش: <select id="rate"><option value="0.75">۰٫۷۵</option><option value="1" selected>۱</option><option value="1.25">۱٫۲۵</option><option value="1.5">۱٫۵</option><option value="2">۲</option></select></div>
++<ul>${list || "<li>هنوز صدایی نیست.</li>"}</ul>
++<script>const r=document.getElementById('rate');r.onchange=()=>document.querySelectorAll('audio').forEach(a=>a.playbackRate=+r.value);
++document.querySelectorAll('audio').forEach(a=>a.addEventListener('play',()=>a.playbackRate=+r.value));</script>
++</body></html>`;
++  return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
++}
++
++/** اگر مسیر عمومی باشد پاسخ می‌دهد؛ در غیر این صورت null. */
++export async function handlePublic(request: Request, env: Env, url: URL): Promise<Response | null> {
++  if (request.method !== "GET") return null;
++  const audio = url.pathname.match(/^\/audio\/([\w-]{8,200})$/);
++  if (audio) return streamAudio(env, audio[1]);
++  const rss = url.pathname.match(/^\/rss\/(-?\d+)\.xml$/);
++  if (rss) return feed(env, url, Number(rss[1]));
++  const pl = url.pathname.match(/^\/player\/(-?\d+)$/);
++  if (pl) return player(env, url, Number(pl[1]));
++  return null;
++}
+diff --git a/worker/src/settings.ts b/worker/src/settings.ts
+index 2103a48..d338f32 100644
+--- a/worker/src/settings.ts
++++ b/worker/src/settings.ts
+@@ -10,6 +10,7 @@ export const DEFAULTS = {
+   daily_limit: 0,
+   translate: 0,
+   enabled: 1,
++  convert_mode: "auto",
+ } as const;
+ 
+ export type ChannelSettings = typeof DEFAULTS & {
+@@ -22,7 +23,7 @@ export type ChannelSettings = typeof DEFAULTS & {
+ };
+ 
+ const SELECT = `SELECT chat_id, username, title, mode, voice_id, summarize, music,
+-  edit_updates, daily_limit, translate, enabled, added_by, created_at, updated_at
++  edit_updates, daily_limit, translate, enabled, convert_mode, added_by, created_at, updated_at
+   FROM channels WHERE chat_id = ?`;
+ 
+ function withDefaults(row: Record<string, unknown> | null, chatId: number): ChannelSettings {
+@@ -155,6 +156,14 @@ export async function reportJob(
+       )
+       .bind(body.chat_id, day)
+       .run();
++    // شمارنده‌ی کل سرویس (برای سقف GLOBAL_DAILY_CAP)
++    await db
++      .prepare(
++        `INSERT INTO usage_daily (chat_id, day, count) VALUES (-1, ?, 1)
++         ON CONFLICT(chat_id, day) DO UPDATE SET count = count + 1`
++      )
++      .bind(day)
++      .run();
+   }
+ }
+ 

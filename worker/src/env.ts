@@ -17,6 +17,8 @@ export interface Env {
   TELEGRAM_WEBHOOK_SECRET?: string;
   /** توکن مشترک Worker ↔ سرویس پایتون (secret) */
   INTERNAL_TOKEN?: string;
+  /** کلید امضای فید RSS و صفحه‌ی پخش (secret؛ همان مقدار در GitHub Secrets) */
+  RSS_SECRET?: string;
 }
 
 /** پیامی که Worker برای سرویس پایتون می‌فرستد */
@@ -33,6 +35,8 @@ export interface JobPayload {
     username?: string;
   };
   message_id?: number;
+  /** file_id بزرگ‌ترین نسخه‌ی عکس پست (برای توضیح تصویر و برندسازی) */
+  photo_file_id?: string;
   text?: string;
   entities?: TelegramEntity[];
   /** آیا این آپدیت، ویرایش پست قبلی است؟ */
@@ -63,7 +67,7 @@ export interface ChannelPost {
   caption?: string;
   entities?: TelegramEntity[];
   caption_entities?: TelegramEntity[];
-  photo?: unknown;
+  photo?: { file_id: string }[];
   video?: unknown;
   document?: unknown;
 }

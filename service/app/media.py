@@ -390,6 +390,29 @@ def _background(w: int, h: int) -> Image.Image:
     return img
 
 
+# آواتار کانال برای برندسازی ویدیو (کش‌شده برای همه‌ی فریم‌ها)
+_BRAND: dict[str, Any] = {"avatar": None}
+
+
+def set_brand_avatar(data: bytes | None) -> None:
+    """آواتار گرد کانال را برای ویدیوهای بعدی ثبت می‌کند (None = بدون آواتار)."""
+    import io
+
+    if not data:
+        _BRAND["avatar"] = None
+        return
+    try:
+        src = Image.open(io.BytesIO(data)).convert("RGBA").resize((120, 120))
+    except Exception as exc:  # noqa: BLE001 — آواتار خراب نباید ویدیو را بشکند
+        print(f"[media] آواتار خوانده نشد: {exc}")
+        _BRAND["avatar"] = None
+        return
+    mask = Image.new("L", (120, 120), 0)
+    ImageDraw.Draw(mask).ellipse((0, 0, 119, 119), fill=255)
+    src.putalpha(mask)
+    _BRAND["avatar"] = src
+
+
 def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -> Image.Image:
     """محتوای یک قاب را روی تصویر پس‌زمینه می‌کشد.
 
@@ -435,6 +458,10 @@ def _draw_content(img: Image.Image, layout: Layout, active: int | None = None) -
     brand_font = _font(46)
     bw = _tl(draw, brand, brand_font)
     _dt(draw, ((w - bw) / 2, layout.brand_y + 60), brand, brand_font, (255, 255, 255))
+    avatar = _BRAND.get("avatar")
+    if avatar is not None:
+        # آواتار کانال کنار نام برند، در پایین قاب
+        img.paste(avatar, (int((w - bw) / 2 - 150), layout.brand_y + 40), avatar)
     return img
 
 

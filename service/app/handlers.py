@@ -225,6 +225,8 @@ async def send_post_audio(chat_id, reply_to, text: str, settings: dict, opts: di
     if not prepared.text.strip():
         return
     link = textprep.post_link({"username": settings.get("username")}, reply_to)
+    if mode in ("video", "both"):
+        media.set_brand_avatar(await _tg().channel_avatar(chat_id))
     workdir = Path(tempfile.mkdtemp(prefix="job_", dir=str(CFG.data_dir / "work")))
     try:
         for i, chunk in enumerate(textprep.split_long(prepared.text, CFG.voice_max_chars), start=1):
@@ -313,6 +315,24 @@ async def handle_setup(payload: dict[str, Any]) -> None:
         print(f"[setup] پیام راه‌اندازی به {owner} نرسید: {exc}")
 
 
+async def alt_text_for(text: str, photo_id: Any) -> str:
+    """اگر پست عکس دارد، توضیح کوتاه آن (Gemini) را به ابتدای متن اضافه می‌کند.
+
+    بدون کلید GEMINI_API_KEY یا در خطا، متن اصلی برگردانده می‌شود.
+    """
+    if not photo_id or not text.strip() or not CFG.gemini_api_key:
+        return text
+    raw = await _tg().download(str(photo_id))
+    if not raw:
+        return text
+    lang_hint = "fa" if textprep.detect_lang(text) == "fa" else "en"
+    desc = await llm.describe_image(raw, lang_hint)
+    if not desc:
+        return text
+    label = "توضیح تصویر: " if lang_hint == "fa" else "Image: "
+    return f"{label}{desc}\n{text}"
+
+
 async def handle_post(payload: dict[str, Any]) -> None:
     chat = payload.get("chat") or {}
     chat_id = int(chat.get("id", 0))
@@ -349,12 +369,11 @@ async def handle_post(payload: dict[str, Any]) -> None:
             return
         from . import digest
 
-        await digest.enqueue(
-            chat_id,
-            int(message_id or 0),
-            text,
-            {k: v for k, v in directives.items() if k in ("mode", "voice_id", "dialog", "translate")},
-        )
+        opts = {k: v for k, v in directives.items() if k in ("mode", "voice_id", "dialog", "translate")}
+        # شناسه‌ی عکس را نگه می‌داریم تا توضیح تصویر موقع تبدیل ساخته شود
+        if payload.get("photo_file_id") and not directives.get("no_alt"):
+            opts["photo_file_id"] = str(payload["photo_file_id"])
+        await digest.enqueue(chat_id, int(message_id or 0), text, opts)
         return
 
     # #بشنو: به‌جای ساختن صدا، متن با دکمه‌ی «🔊 بشنو» فرستاده می‌شود (صدا فقط بر درخواست)
@@ -366,6 +385,10 @@ async def handle_post(payload: dict[str, Any]) -> None:
             reply_markup={"inline_keyboard": [[{"text": "🔊 بشنو", "callback_data": "listen"}]]},
         )
         return
+
+    # توضیح تصویر برای نابینایان: اگر پست عکس دارد، در ابتدای متن توصیف می‌شود (#بدون‌توضیح برای خاموش‌کردن)
+    if not directives.get("no_alt"):
+        text = await alt_text_for(text, payload.get("photo_file_id"))
 
     # #انگلیسی / #ترجمه: ترجمه با Gemini (رایگان)؛ اگر نشد، متن اصلی خوانده می‌شود
     if directives.get("translate"):
@@ -473,6 +496,10 @@ async def handle_post(payload: dict[str, Any]) -> None:
         want_video = mode in ("video", "both")
         style = str(settings.get("video_style") or CFG.video_style or "karaoke").lower()
         karaoke = want_video and style == "karaoke"
+
+        if want_video:
+            # آواتار کانال یک‌بار برای کل این پست گرفته می‌شود (برندسازی ویدیو)
+            media.set_brand_avatar(await _tg().channel_avatar(chat_id))
 
         for i, chunk in enumerate(chunks, start=1):
             # برای ویدیوی متحرک، زمان شروع هر کلمه را هم می‌گیریم
@@ -671,7 +698,8 @@ async def handle_command(payload: dict[str, Any]) -> None:
             f"📊 آمار شما\n"
             f"امروز: {used_today} تبدیل\n"
             f"باقی‌مانده‌ی امروز: {left}\n"
-            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}",
+            f"کل موفق: {totals.get('done', 0)} · ناموفق: {totals.get('failed', 0)}\n"
+            f"🔊 دفعات «بشنو»: {await store.listen_count(chat_id)}",
             reply_to=reply_to,
         )
         return
@@ -857,6 +885,7 @@ async def handle_callback(payload: dict[str, Any]) -> None:
     if data == "listen" and message_id:
         await _tg().answer_callback(cb_id, "🔊 در حال ساخت صدا…")
         listen_settings = payload.get("settings") or await store.get_settings(_settings_target(chat), chat)
+        await store.bump_listen(chat_id)
         await _send_listen(chat_id, int(message_id), payload.get("text") or "", listen_settings)
         return
 

@@ -183,6 +183,31 @@ class Telegram:
     async def me(self) -> dict[str, Any]:
         return await self.call("getMe")
 
+    async def download(self, file_id: str) -> bytes | None:
+        """دانلود یک فایل تلگرام (عکس پست، آواتار کانال) با Bot API رایگان."""
+        try:
+            info = await self.call("getFile", file_id=file_id)
+            path = info.get("file_path")
+            if not path:
+                return None
+            r = await self._client.get(f"https://api.telegram.org/file/bot{self.token}/{path}")
+            r.raise_for_status()
+            return r.content
+        except Exception as exc:  # noqa: BLE001
+            print(f"[tg] دانلود فایل شکست خورد: {exc}")
+            return None
+
+    async def channel_avatar(self, chat_id: int) -> bytes | None:
+        """آواتار کوچک کانال/گروه (اگر ربات دسترسی دیدن آن را داشته باشد)."""
+        try:
+            chat = await self.call("getChat", chat_id=chat_id)
+            photo = chat.get("photo") or {}
+            file_id = photo.get("small_file_id") or photo.get("big_file_id")
+            return await self.download(file_id) if file_id else None
+        except Exception as exc:  # noqa: BLE001
+            print(f"[tg] آواتار کانال گرفته نشد: {exc}")
+            return None
+
     async def member(self, chat_id: int, user_id: int) -> dict[str, Any]:
         """وضعیت و دسترسی‌های یک کاربر در چت (مثلاً خود ربات)."""
         try:

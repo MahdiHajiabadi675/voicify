@@ -208,6 +208,7 @@ _SKIP_TAGS = {"بیصدا", "nosound"}
 _TRANSLATE_TAGS = {"انگلیسی", "english", "ترجمه"}
 _LISTEN_TAGS = {"بشنو", "listen"}
 _DIALOG_TAGS = {"گفتگو", "دیالوگ", "dialog"}
+_NOALT_TAGS = {"بدونتوضیح", "noalt"}
 _EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
 _MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
 _VOICE_TAGS = {
@@ -251,6 +252,9 @@ def parse_directives(text: str) -> tuple[str, dict[str, Any]]:
             return ""
         if key in _DIALOG_TAGS:
             opts["dialog"] = True
+            return ""
+        if key in _NOALT_TAGS:
+            opts["no_alt"] = True
             return ""
         if key in _MODE_TAGS:
             opts["mode"] = _MODE_TAGS[key]

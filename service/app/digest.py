@@ -206,9 +206,9 @@ async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
             await store.queue_set(pid, "dropped")
             continue
         try:
-            await handlers.send_post_audio(
-                chat_id, int(p["message_id"]), str(p["text"]), settings, p.get("opts") or {}
-            )
+            opts = p.get("opts") or {}
+            body = await handlers.alt_text_for(str(p["text"]), opts.get("photo_file_id"))
+            await handlers.send_post_audio(chat_id, int(p["message_id"]), body, settings, opts)
             await store.queue_set(pid, "done")
             done += 1
         except Exception as exc:  # noqa: BLE001 — یک شکست نباید بقیه‌ی انتخاب‌ها را بخواباند

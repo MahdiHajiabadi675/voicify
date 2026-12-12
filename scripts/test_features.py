@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parents[1]
 os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-feat-")
 sys.path.insert(0, str(ROOT / "service"))
 
-from app import handlers, store, subtitles, textprep  # noqa: E402
+from app import handlers, media, store, subtitles, textprep  # noqa: E402
 
 FAILS: list[str] = []
 
@@ -53,6 +53,22 @@ check("یک گوینده گفتگو نیست", textprep.split_dialog("علی: س
 _, o = textprep.parse_directives("متن #گفتگو #بشنو #انگلیسی")
 check("هشتگ‌های گفتگو/بشنو/انگلیسی شناسایی می‌شوند",
       o == {"dialog": True, "listen": True, "translate": True}, o)
+
+print("توضیح تصویر و آواتار:")
+_, o = textprep.parse_directives("عکس #بدون‌توضیح")
+check("#بدون‌توضیح توضیح تصویر را خاموش می‌کند", o == {"no_alt": True}, o)
+import io as _io
+from PIL import Image as _Image
+_buf = _io.BytesIO(); _Image.new("RGB", (300, 300), (230, 80, 60)).save(_buf, "PNG")
+media.set_brand_avatar(_buf.getvalue())
+check("آواتار کانال ثبت شد", media._BRAND.get("avatar") is not None)
+media.set_brand_avatar(b"not-an-image")
+check("آواتار خراب، ویدیو را نمی‌شکند", media._BRAND.get("avatar") is None)
+media.set_brand_avatar(_buf.getvalue())
+_lay = media.prepare_layout("سلام دنیا", "fa", "کانال تست")
+media.render_frame(_lay, Path(tempfile.gettempdir()) / "voicify_brand_test.png", active=None)
+check("فریم برندشده ساخته شد", (Path(tempfile.gettempdir()) / "voicify_brand_test.png").exists())
+media.set_brand_avatar(None)
 
 print("بی‌صدا و لیست سیاه (مسیر پردازش):")
 sent: list[str] = []

@@ -94,3 +94,36 @@ async def translate(text: str, target: str = "English") -> str | None:
     except Exception as exc:  # noqa: BLE001
         print(f"[llm] ترجمه انجام نشد: {exc}")
         return None
+
+
+async def describe_image(data: bytes, lang: str = "fa") -> str | None:
+    """توضیح کوتاه یک عکس برای نابینایان (Gemini، سهمیه‌ی رایگان)."""
+    if not CFG.gemini_api_key or not data:
+        return None
+    import base64
+
+    instruction = (
+        "این عکس را برای شخص نابینا در حداکثر دو جمله‌ی کوتاه توصیف کن. "
+        "فقط توصیف را بنویس، بدون عنوان. به فارسی." if lang == "fa"
+        else "Describe this image for a blind listener in at most two short sentences. Only the description."
+    )
+    payload = {
+        "contents": [{"parts": [
+            {"text": instruction},
+            {"inline_data": {"mime_type": "image/jpeg", "data": base64.b64encode(data).decode()}},
+        ]}],
+        "generationConfig": {"maxOutputTokens": 200, "temperature": 0.2},
+    }
+    url = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent"
+    try:
+        async with httpx.AsyncClient(timeout=45) as client:
+            r = await client.post(url, params={"key": CFG.gemini_api_key}, json=payload)
+            if r.status_code != 200:
+                print(f"[llm] توضیح تصویر: Gemini {r.status_code}")
+                return None
+            parts = r.json()["candidates"][0]["content"]["parts"]
+            out = "".join(p.get("text", "") for p in parts).strip()
+            return out[:400] or None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[llm] توضیح تصویر انجام نشد: {exc}")
+        return None

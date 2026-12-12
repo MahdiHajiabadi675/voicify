@@ -1,3 +1,4 @@
+import { handlePublic } from "./public";
 import type { Env, JobPayload, Update } from "./env";
 import { getChannel, upsertChannel, reportJob } from "./settings";
 import { bodyOf, looksLikeCommand } from "./telegram";
@@ -97,6 +98,7 @@ async function onWebhook(request: Request, env: Env): Promise<Response> {
       from: post.from,
       message_id: post.message_id,
       text,
+      photo_file_id: post.photo?.length ? post.photo[post.photo.length - 1].file_id : undefined,
       entities: post.entities ?? post.caption_entities ?? [],
       settings: settings as unknown as Record<string, unknown>,
     };
@@ -172,6 +174,10 @@ export default {
       if (request.method === "GET" && (url.pathname === "/" || url.pathname === "/healthz")) {
         return json({ ok: true, service: "voicify-worker" });
       }
+
+      // ── مسیرهای عمومی: صدا، فید RSS، صفحه‌ی پخش ──
+      const pub = await handlePublic(request, env, url);
+      if (pub) return pub;
 
       // ── وب‌هوک تلگرام ──
       if (request.method === "POST" && url.pathname === "/telegram/webhook") {

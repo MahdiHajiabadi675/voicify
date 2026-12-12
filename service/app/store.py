@@ -308,6 +308,22 @@ def _used(conn: sqlite3.Connection, key: int) -> int:
     return int(row["count"]) if row else 0
 
 
+async def bump_listen(chat_id: int) -> None:
+    """شمارنده‌ی کلیک «🔊 بشنو» برای هر کانال/کاربر (تقریبی: خواندن-نوشتن ساده در kv)."""
+    try:
+        n = int(await get_kv(f"listens:{chat_id}", 0) or 0)
+        await set_kv(f"listens:{chat_id}", n + 1)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[store] شمارنده‌ی بشنو ذخیره نشد: {exc}")
+
+
+async def listen_count(chat_id: int) -> int:
+    try:
+        return int(await get_kv(f"listens:{chat_id}", 0) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 async def used_today(key: int) -> int:
     """تعداد تبدیل‌های امروزِ یک کلید (chat_id کاربر/کانال یا GLOBAL_KEY)."""
     if PRODUCTION_MODE:
