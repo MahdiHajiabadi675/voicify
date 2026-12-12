@@ -684,6 +684,26 @@ async def queue_due(now: str) -> list[dict[str, Any]]:
     return [_row(r) for r in rows]  # type: ignore[misc]
 
 
+async def channel_activity(days: int = 7) -> list[dict[str, Any]]:
+    """آمار هر کانال: مالک، عنوان، حالت تبدیل، تعداد موفق/ناموفق در days روز اخیر و آخرین فعالیت."""
+    if PRODUCTION_MODE:
+        data = await _api("GET", "/api/activity", params={"days": days})
+        return list(data.get("items", []))
+    conn = _db()
+    with _lock:
+        rows = conn.execute(
+            """SELECT c.chat_id, c.title, c.added_by AS owner_id, c.convert_mode,
+                 (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'done'
+                    AND j.created_at >= datetime('now', ?)) AS done,
+                 (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'failed'
+                    AND j.created_at >= datetime('now', ?)) AS failed,
+                 (SELECT MAX(created_at) FROM jobs j WHERE j.chat_id = c.chat_id) AS last_at
+               FROM channels c""",
+            (f"-{days} days", f"-{days} days"),
+        ).fetchall()
+    return [dict(r) for r in rows]
+
+
 async def queue_expire(minutes: int) -> None:
     if PRODUCTION_MODE:
         await _api("POST", "/api/pending/expire", params={"min": minutes})

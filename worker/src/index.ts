@@ -218,6 +218,21 @@ export default {
             .run();
           return json({ ok: true });
         }
+        // فعالیت کانال‌ها برای گزارش هفتگی و هشدار سکوت (مالک، آمار اخیر، آخرین فعالیت)
+        if (url.pathname === "/api/activity" && request.method === "GET") {
+          const days = Math.min(90, Math.max(1, Number(url.searchParams.get("days") ?? "7")));
+          const win = `-${days} days`;
+          const rows = await env.DB.prepare(
+            `SELECT c.chat_id, c.title, c.added_by AS owner_id, c.convert_mode,
+               (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'done' AND j.created_at >= datetime('now', ?)) AS done,
+               (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'failed' AND j.created_at >= datetime('now', ?)) AS failed,
+               (SELECT MAX(created_at) FROM jobs j WHERE j.chat_id = c.chat_id) AS last_at
+             FROM channels c`
+          )
+            .bind(win, win)
+            .all();
+          return json({ items: rows.results ?? [] });
+        }
         if (url.pathname === "/api/pending/due" && request.method === "GET") {
           const now = url.searchParams.get("now") ?? "";
           const rows = await env.DB.prepare(

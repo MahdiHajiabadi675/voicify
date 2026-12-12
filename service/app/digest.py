@@ -27,6 +27,8 @@ from .config import CFG
 EVERY_MIN = int(os.getenv("DIGEST_EVERY_MIN", "120") or 120)
 DECIDE_MIN = 30       # مهلت پاسخ مالک
 SCHEDULE_HOURS = (1, 3, 6, 24)  # گزینه‌های زمان‌بندی انتشار
+REPORT_EVERY_DAYS = 7           # گزارش هفتگی به مالک
+SILENCE_HOURS = int(os.getenv("SILENCE_ALERT_HOURS", "72") or 72)  # هشدار اگر این‌همه ساعت پستی نباشد
 PENDING_MIN = 180     # حداکثر نگه‌داری متن پست
 MAX_ITEMS = 10        # پست‌ها در هر خلاصه
 
@@ -110,10 +112,64 @@ async def _expire(d: dict[str, Any]) -> None:
             await store.queue_set(int(pid), "dropped")
 
 
+async def _maintenance(now: datetime) -> None:
+    """گزارش هفتگی به مالک، و هشدار سکوت کانال (هر ۲۴ ساعت حداکثر یک بار)."""
+    tg = handlers._tg()
+    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+    for r in await store.channel_activity(REPORT_EVERY_DAYS):
+        owner = r.get("owner_id")
+        if not owner:
+            continue
+        chat_id = int(r["chat_id"])
+        title = r.get("title") or str(chat_id)
+
+        last_rep = _parse(await store.get_kv(f"weekly:{chat_id}", None))
+        if last_rep is None:
+            await store.set_kv(f"weekly:{chat_id}", stamp)  # اولین بار: فقط زمان را ثبت می‌کنیم
+        elif now - last_rep >= timedelta(days=REPORT_EVERY_DAYS):
+            await store.set_kv(f"weekly:{chat_id}", stamp)
+            if (r.get("done") or 0) or (r.get("failed") or 0):
+                listens = await store.listen_count(chat_id)
+                text = (
+                    f"📊 گزارش هفتگی «{title}»\n\n"
+                    f"پست‌های موفق: {r.get('done') or 0}\n"
+                    f"ناموفق: {r.get('failed') or 0}\n"
+                    f"کل دفعات «🔊 بشنو» (از ابتدا): {listens}"
+                )
+                try:
+                    await tg.send_message(int(owner), text)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"[report] گزارش هفتگی به {owner} نرسید: {exc}")
+
+        # هشدار سکوت: فقط برای کانال‌هایی که قبلاً پست داشته‌اند و حالت دیجیست نیستند
+        last_at = _parse(r.get("last_at"))
+        if last_at is None or r.get("convert_mode") == "digest":
+            continue
+        if now - last_at < timedelta(hours=SILENCE_HOURS):
+            continue
+        last_alert = _parse(await store.get_kv(f"silence:{chat_id}", None))
+        if last_alert and now - last_alert < timedelta(hours=24):
+            continue
+        await store.set_kv(f"silence:{chat_id}", stamp)
+        text = (
+            f"🔕 «{title}» حدود {SILENCE_HOURS} ساعت است پستی برای تبدیل دریافت نکرده است.\n\n"
+            "اگر کانال واقعاً خلوت است یا فقط عکس می‌گذارد، این هشدار را نادیده بگیرید. "
+            "در غیر این صورت بررسی کنید که ربات هنوز ادمین کانال باشد و /status را بزنید."
+        )
+        try:
+            await tg.send_message(int(owner), text)
+        except Exception as exc:  # noqa: BLE001
+            print(f"[silence] هشدار به {owner} نرسید: {exc}")
+
+
 async def tick() -> None:
     """یک نوبت کار دوره‌ای: منقضی‌کردن، و فرستادن خلاصه‌های تازه."""
     now = datetime.now(timezone.utc)
     await store.queue_expire(PENDING_MIN)
+    try:
+        await _maintenance(now)
+    except Exception as exc:  # noqa: BLE001 — خطای گزارش نباید تبدیل پست‌ها را متوقف کند
+        print(f"[maintenance] شکست خورد: {exc}")
 
     for d in await store.digest_list("open"):
         created = _parse(d.get("created_at"))

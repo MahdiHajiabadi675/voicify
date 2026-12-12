@@ -423,6 +423,107 @@ index 0000000..ccedb4c
 +    print(f"❌ {len(FAILS)} تست ناموفق")
 +    sys.exit(1)
 +print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/scripts/test_maintenance.py b/scripts/test_maintenance.py
+new file mode 100644
+index 0000000..323de47
+--- /dev/null
++++ b/scripts/test_maintenance.py
+@@ -0,0 +1,95 @@
++"""تست گزارش هفتگی و هشدار سکوت (حالت محلی، بدون شبکه).
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_maintenance.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sqlite3
++import sys
++import tempfile
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++DATA = tempfile.mkdtemp(prefix="voicify-maint-")
++os.environ["DATA_DIR"] = DATA
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import digest, handlers, store  # noqa: E402
++
++FAILS: list[str] = []
++CHAT, OWNER = -1003, 99
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++class FakeTG:
++    def __init__(self) -> None:
++        self.sent: list[tuple[int, str]] = []
++
++    async def send_message(self, chat_id, text, reply_markup=None, **kw):
++        self.sent.append((chat_id, text))
++        return {"message_id": 1}
++
++
++tg = FakeTG()
++handlers._tg = lambda: tg
++
++
++def db() -> sqlite3.Connection:
++    return sqlite3.connect(Path(DATA) / "voicify.db")
++
++
++def ago(days: float) -> str:
++    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
++
++
++async def main() -> None:
++    store._db()
++    conn = db()
++    conn.execute(
++        "INSERT OR REPLACE INTO channels (chat_id, title, added_by, convert_mode) VALUES (?, 'کانال تست', ?, 'auto')",
++        (CHAT, OWNER),
++    )
++    conn.execute(
++        "INSERT INTO jobs (id, chat_id, message_id, status, created_at) VALUES ('j1', ?, 1, 'done', ?)",
++        (CHAT, ago(10)),
++    )
++    conn.commit()
++    conn.close()
++
++    print("گزارش هفتگی:")
++    await digest._maintenance(datetime.now(timezone.utc))
++    check("اولین بار فقط زمان ثبت شد و پیام نرفت", tg.sent == [] or all("گزارش هفتگی" not in t for _, t in tg.sent), tg.sent)
++    check("زمان گزارش ثبت شد", (await store.get_kv(f"weekly:{CHAT}")) is not None)
++
++    print("هشدار سکوت:")
++    conn = db()
++    conn.execute("DELETE FROM kv WHERE k = ?", (f"silence:{CHAT}",))  # از اجرای اول، خنک‌سازی را پاک می‌کنیم
++    conn.execute("UPDATE jobs SET created_at = ? WHERE id = 'j1'", (ago(5),))
++    conn.execute("UPDATE kv SET v = ? WHERE k = ?", ('"' + ago(8) + '"', f"weekly:{CHAT}"))
++    conn.commit()
++    conn.close()
++    tg.sent.clear()
++    await digest._maintenance(datetime.now(timezone.utc))
++    check("بعد از سکوت طولانی، هشدار به مالک رفت", any(c == OWNER and "پستی" in t for c, t in tg.sent), tg.sent)
++    check("گزارش هفتگی هم رفت", any("گزارش هفتگی" in t for _, t in tg.sent), tg.sent)
++
++    tg.sent.clear()
++    await digest._maintenance(datetime.now(timezone.utc))
++    check("هشدار تکراری در ۲۴ ساعت نمی‌آید", not any("پستی" in t for _, t in tg.sent), tg.sent)
++
++    print()
++    if FAILS:
++        print(f"❌ {len(FAILS)} تست ناموفق")
++        sys.exit(1)
++    print("✅ همه‌ی تست‌ها گذشتند")
++
++
++asyncio.run(main())
 diff --git a/scripts/test_piper.py b/scripts/test_piper.py
 new file mode 100644
 index 0000000..14861b3
@@ -722,10 +823,10 @@ index 220644a..8f797ad 100644
  
 diff --git a/service/app/digest.py b/service/app/digest.py
 new file mode 100644
-index 0000000..1ae72c9
+index 0000000..53b1520
 --- /dev/null
 +++ b/service/app/digest.py
-@@ -0,0 +1,264 @@
+@@ -0,0 +1,320 @@
 +"""حالت «خلاصه‌ی پرسش» (convert_mode = digest).
 +
 +پست‌های جدیدِ کانال جمع می‌شوند. هر چند ساعت (DIGEST_EVERY_MIN، پیش‌فرض ۱۲۰)
@@ -755,6 +856,8 @@ index 0000000..1ae72c9
 +EVERY_MIN = int(os.getenv("DIGEST_EVERY_MIN", "120") or 120)
 +DECIDE_MIN = 30       # مهلت پاسخ مالک
 +SCHEDULE_HOURS = (1, 3, 6, 24)  # گزینه‌های زمان‌بندی انتشار
++REPORT_EVERY_DAYS = 7           # گزارش هفتگی به مالک
++SILENCE_HOURS = int(os.getenv("SILENCE_ALERT_HOURS", "72") or 72)  # هشدار اگر این‌همه ساعت پستی نباشد
 +PENDING_MIN = 180     # حداکثر نگه‌داری متن پست
 +MAX_ITEMS = 10        # پست‌ها در هر خلاصه
 +
@@ -838,10 +941,64 @@ index 0000000..1ae72c9
 +            await store.queue_set(int(pid), "dropped")
 +
 +
++async def _maintenance(now: datetime) -> None:
++    """گزارش هفتگی به مالک، و هشدار سکوت کانال (هر ۲۴ ساعت حداکثر یک بار)."""
++    tg = handlers._tg()
++    stamp = now.strftime("%Y-%m-%d %H:%M:%S")
++    for r in await store.channel_activity(REPORT_EVERY_DAYS):
++        owner = r.get("owner_id")
++        if not owner:
++            continue
++        chat_id = int(r["chat_id"])
++        title = r.get("title") or str(chat_id)
++
++        last_rep = _parse(await store.get_kv(f"weekly:{chat_id}", None))
++        if last_rep is None:
++            await store.set_kv(f"weekly:{chat_id}", stamp)  # اولین بار: فقط زمان را ثبت می‌کنیم
++        elif now - last_rep >= timedelta(days=REPORT_EVERY_DAYS):
++            await store.set_kv(f"weekly:{chat_id}", stamp)
++            if (r.get("done") or 0) or (r.get("failed") or 0):
++                listens = await store.listen_count(chat_id)
++                text = (
++                    f"📊 گزارش هفتگی «{title}»\n\n"
++                    f"پست‌های موفق: {r.get('done') or 0}\n"
++                    f"ناموفق: {r.get('failed') or 0}\n"
++                    f"کل دفعات «🔊 بشنو» (از ابتدا): {listens}"
++                )
++                try:
++                    await tg.send_message(int(owner), text)
++                except Exception as exc:  # noqa: BLE001
++                    print(f"[report] گزارش هفتگی به {owner} نرسید: {exc}")
++
++        # هشدار سکوت: فقط برای کانال‌هایی که قبلاً پست داشته‌اند و حالت دیجیست نیستند
++        last_at = _parse(r.get("last_at"))
++        if last_at is None or r.get("convert_mode") == "digest":
++            continue
++        if now - last_at < timedelta(hours=SILENCE_HOURS):
++            continue
++        last_alert = _parse(await store.get_kv(f"silence:{chat_id}", None))
++        if last_alert and now - last_alert < timedelta(hours=24):
++            continue
++        await store.set_kv(f"silence:{chat_id}", stamp)
++        text = (
++            f"🔕 «{title}» حدود {SILENCE_HOURS} ساعت است پستی برای تبدیل دریافت نکرده است.\n\n"
++            "اگر کانال واقعاً خلوت است یا فقط عکس می‌گذارد، این هشدار را نادیده بگیرید. "
++            "در غیر این صورت بررسی کنید که ربات هنوز ادمین کانال باشد و /status را بزنید."
++        )
++        try:
++            await tg.send_message(int(owner), text)
++        except Exception as exc:  # noqa: BLE001
++            print(f"[silence] هشدار به {owner} نرسید: {exc}")
++
++
 +async def tick() -> None:
 +    """یک نوبت کار دوره‌ای: منقضی‌کردن، و فرستادن خلاصه‌های تازه."""
 +    now = datetime.now(timezone.utc)
 +    await store.queue_expire(PENDING_MIN)
++    try:
++        await _maintenance(now)
++    except Exception as exc:  # noqa: BLE001 — خطای گزارش نباید تبدیل پست‌ها را متوقف کند
++        print(f"[maintenance] شکست خورد: {exc}")
 +
 +    for d in await store.digest_list("open"):
 +        created = _parse(d.get("created_at"))
@@ -1783,7 +1940,7 @@ index 214e98e..570b4cc 100644
      ]
      return {"inline_keyboard": rows}
 diff --git a/service/app/store.py b/service/app/store.py
-index 058e14c..fed61f7 100644
+index 058e14c..e5030ab 100644
 --- a/service/app/store.py
 +++ b/service/app/store.py
 @@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
@@ -2023,7 +2180,7 @@ index 058e14c..fed61f7 100644
  def quota_ok(chat_id: int, limit: int) -> bool:
      """سقف روزانه تبدیل هر کانال. limit=0 یعنی نامحدود."""
      if not limit or limit <= 0:
-@@ -368,3 +566,208 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
+@@ -368,3 +566,228 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
  async def close() -> None:
      if _http is not None:
          await _http.aclose()
@@ -2143,6 +2300,26 @@ index 058e14c..fed61f7 100644
 +            (now,),
 +        ).fetchall()
 +    return [_row(r) for r in rows]  # type: ignore[misc]
++
++
++async def channel_activity(days: int = 7) -> list[dict[str, Any]]:
++    """آمار هر کانال: مالک، عنوان، حالت تبدیل، تعداد موفق/ناموفق در days روز اخیر و آخرین فعالیت."""
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/activity", params={"days": days})
++        return list(data.get("items", []))
++    conn = _db()
++    with _lock:
++        rows = conn.execute(
++            """SELECT c.chat_id, c.title, c.added_by AS owner_id, c.convert_mode,
++                 (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'done'
++                    AND j.created_at >= datetime('now', ?)) AS done,
++                 (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'failed'
++                    AND j.created_at >= datetime('now', ?)) AS failed,
++                 (SELECT MAX(created_at) FROM jobs j WHERE j.chat_id = c.chat_id) AS last_at
++               FROM channels c""",
++            (f"-{days} days", f"-{days} days"),
++        ).fetchall()
++    return [dict(r) for r in rows]
 +
 +
 +async def queue_expire(minutes: int) -> None:
@@ -2531,7 +2708,7 @@ index 3f12b79..55656d1 100644
    document?: unknown;
  }
 diff --git a/worker/src/index.ts b/worker/src/index.ts
-index a6736af..e750177 100644
+index a6736af..d5ca8ab 100644
 --- a/worker/src/index.ts
 +++ b/worker/src/index.ts
 @@ -1,3 +1,4 @@
@@ -2584,7 +2761,7 @@ index a6736af..e750177 100644
        // ── وب‌هوک تلگرام ──
        if (request.method === "POST" && url.pathname === "/telegram/webhook") {
          return await onWebhook(request, env);
-@@ -167,6 +192,201 @@ export default {
+@@ -167,6 +192,216 @@ export default {
            return json({ ok: true });
          }
  
@@ -2613,6 +2790,21 @@ index a6736af..e750177 100644
 +            .bind(`-${minutes} minutes`)
 +            .run();
 +          return json({ ok: true });
++        }
++        // فعالیت کانال‌ها برای گزارش هفتگی و هشدار سکوت (مالک، آمار اخیر، آخرین فعالیت)
++        if (url.pathname === "/api/activity" && request.method === "GET") {
++          const days = Math.min(90, Math.max(1, Number(url.searchParams.get("days") ?? "7")));
++          const win = `-${days} days`;
++          const rows = await env.DB.prepare(
++            `SELECT c.chat_id, c.title, c.added_by AS owner_id, c.convert_mode,
++               (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'done' AND j.created_at >= datetime('now', ?)) AS done,
++               (SELECT COUNT(*) FROM jobs j WHERE j.chat_id = c.chat_id AND j.status = 'failed' AND j.created_at >= datetime('now', ?)) AS failed,
++               (SELECT MAX(created_at) FROM jobs j WHERE j.chat_id = c.chat_id) AS last_at
++             FROM channels c`
++          )
++            .bind(win, win)
++            .all();
++          return json({ items: rows.results ?? [] });
 +        }
 +        if (url.pathname === "/api/pending/due" && request.method === "GET") {
 +          const now = url.searchParams.get("now") ?? "";
