@@ -1,5 +1,5 @@
 diff --git a/.github/workflows/bot.yml b/.github/workflows/bot.yml
-index 2614362..edc3eff 100644
+index 2614362..8ec9103 100644
 --- a/.github/workflows/bot.yml
 +++ b/.github/workflows/bot.yml
 @@ -22,6 +22,8 @@ on:
@@ -11,7 +11,33 @@ index 2614362..edc3eff 100644
  
    workflow_dispatch: {}
  
-@@ -84,5 +86,8 @@ jobs:
+@@ -68,7 +70,25 @@ jobs:
+       - name: Dependencies
+         run: pip install --upgrade pip && pip install -r service/requirements.txt
+ 
++      - name: Piper (صدای آفلاین امیر — اختیاری)
++        # اختیاری است: اگر نصب نشود، ربات با edge-tts ادامه می‌دهد
++        continue-on-error: true
++        run: |
++          set -e
++          PIPER_VER=2023.11.14-2
++          curl -fsSL -o /tmp/piper.tgz "https://github.com/rhasspy/piper/releases/download/${PIPER_VER}/piper_linux_x86_64.tar.gz"
++          tar -xzf /tmp/piper.tgz -C "$HOME"
++          MODELS=/tmp/piper-models
++          mkdir -p "$MODELS"
++          BASE="https://huggingface.co/rhasspy/piper-voices/resolve/main/fa/fa_IR/amir/medium"
++          curl -fsSL -o "$MODELS/fa_IR-amir-medium.onnx" "$BASE/fa_IR-amir-medium.onnx"
++          curl -fsSL -o "$MODELS/fa_IR-amir-medium.onnx.json" "$BASE/fa_IR-amir-medium.onnx.json"
++          echo "PIPER_BIN=$HOME/piper/piper" >> "$GITHUB_ENV"
++          echo "PIPER_MODEL_DIR=$MODELS" >> "$GITHUB_ENV"
++          "$HOME/piper/piper" --help >/dev/null 2>&1 && echo "Piper آماده است" || echo "⚠️ Piper اجرا نشد"
++
+       - name: Run
++        id: run
+         env:
+           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+           WORKER_API_URL: ${{ secrets.WORKER_API_URL }}
+@@ -84,5 +104,22 @@ jobs:
            VOICE_MAX_CHARS: ${{ vars.VOICE_MAX_CHARS || '4000' }}
            ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
            GUEST_TTS: ${{ vars.GUEST_TTS || '1' }}
@@ -20,6 +46,20 @@ index 2614362..edc3eff 100644
 +          GLOBAL_DAILY_CAP: ${{ vars.GLOBAL_DAILY_CAP || '0' }}
            GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
          run: python scripts/gh_run.py
++
++      - name: Notify admins on failure
++        # اگر اجرا خطا بدهد، لینک لاگ را برای مدیران ربات می‌فرستد
++        if: failure()
++        env:
++          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
++          ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
++        run: |
++          MSG="⚠️ Voicify: اجرای ربات با خطا متوقف شد.
++          لاگ کامل: https://github.com/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
++          for id in $(echo "$ADMIN_IDS" | tr ',;' '  '); do
++            curl -s -o /dev/null --form-string "chat_id=$id" --form-string "text=$MSG" \
++              "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" || true
++          done
 diff --git a/README.md b/README.md
 index 5b1ac61..ad8c153 100644
 --- a/README.md
@@ -383,6 +423,77 @@ index 0000000..ccedb4c
 +    print(f"❌ {len(FAILS)} تست ناموفق")
 +    sys.exit(1)
 +print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/scripts/test_piper.py b/scripts/test_piper.py
+new file mode 100644
+index 0000000..14861b3
+--- /dev/null
++++ b/scripts/test_piper.py
+@@ -0,0 +1,65 @@
++"""تست صدای آفلاین امیر (Piper) و پشتیبان فرید — بدون شبکه.
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_piper.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++os.environ["DATA_DIR"] = tempfile.mkdtemp(prefix="voicify-piper-")
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import engines, textprep  # noqa: E402
++from app.config import CFG  # noqa: E402
++from app import settings_ui  # noqa: E402
++from app.engines import piper  # noqa: E402
++
++FAILS: list[str] = []
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++print("ثبت صدا:")
++check("امیر در لیست گوینده‌ها است", any(k == "fa-amir" for k, _ in settings_ui.VOICE_OPTIONS))
++check("برچسب #امیر صدا را انتخاب می‌کند", textprep.parse_directives("سلام #امیر")[1].get("voice_id") == "fa-amir")
++check("امیر در /voice پذیرفته می‌شود", "fa-amir" in engines.VOICE_MAP)
++check("بدون پوشه‌ی مدل، مسیر مدل None است", piper.model_path("fa-amir") is None)
++
++print("پشتیبان فرید وقتی Piper در دسترس نیست:")
++used: list[str] = []
++
++
++async def fake_edge(text, voice, lang, out, tune=None):
++    used.append(voice)
++    out.write_bytes(b"x" * 2048)
++    return out
++
++
++engines._engines = lambda: [("edge", True, fake_edge)]
++CFG.piper_bin = ""
++CFG.piper_model_dir = ""
++
++
++async def main() -> None:
++    work = Path(tempfile.mkdtemp(prefix="work-"))
++    syn = await engines.synthesize("سلام دنیا", "fa-amir", "fa", work)
++    check("موتور نهایی edge است", syn.engine == "edge", syn.engine)
++    check("صدای فرید انتخاب شد", used and used[-1] == "fa-IR-FaridNeural", used)
++
++    print()
++    if FAILS:
++        print(f"❌ {len(FAILS)} تست ناموفق")
++        sys.exit(1)
++    print("✅ همه‌ی تست‌ها گذشتند")
++
++
++asyncio.run(main())
 diff --git a/scripts/test_quota.py b/scripts/test_quota.py
 new file mode 100644
 index 0000000..5257cce
@@ -569,10 +680,19 @@ index 0000000..a03fe53
 +
 +asyncio.run(main())
 diff --git a/service/app/config.py b/service/app/config.py
-index 220644a..dbadecf 100644
+index 220644a..8f797ad 100644
 --- a/service/app/config.py
 +++ b/service/app/config.py
-@@ -76,6 +76,10 @@ class Config:
+@@ -53,6 +53,8 @@ class Config:
+     gtts_enabled: bool = True
+     piper_bin: str = ""
+     piper_voice: str = ""
++    # پوشه‌ی مدل‌های Piper؛ هر صدا فایل «<نام>.onnx» را از اینجا می‌خواند
++    piper_model_dir: str = ""
+ 
+     # ── لحن گفتار edge-tts ──
+     # EDGE_RATE: مثل "-6%"  (خالی = تنظیم پیش‌فرض هر صدا)
+@@ -76,6 +78,10 @@ class Config:
      # آیا کاربران عادی هم بتوانند در پیام خصوصی متن بفرستند و صدا بگیرند؟
      # 0 = خیر (فقط مالک) — جلوگیری از مصرف بی‌جهت Actions
      guest_tts: bool = True
@@ -583,7 +703,15 @@ index 220644a..dbadecf 100644
  
      # صف داخلی سرویس
      queue_size: int = 200
-@@ -127,6 +131,8 @@ _config = Config(
+@@ -120,6 +126,7 @@ _config = Config(
+     gtts_enabled=_bool(os.getenv("GTTS_ENABLED"), True),
+     piper_bin=os.getenv("PIPER_BIN", "").strip(),
+     piper_voice=os.getenv("PIPER_VOICE", "").strip(),
++    piper_model_dir=os.getenv("PIPER_MODEL_DIR", "").strip(),
+     edge_rate=os.getenv("EDGE_RATE", "").strip(),
+     edge_pitch=os.getenv("EDGE_PITCH", "+0Hz").strip() or "+0Hz",
+     video_fps=int(os.getenv("VIDEO_FPS", "30")),
+@@ -127,6 +134,8 @@ _config = Config(
      video_style=(os.getenv("VIDEO_STYLE", "karaoke").strip().lower() or "karaoke"),
      admin_ids=_ids(os.getenv("ADMIN_IDS", "")),
      guest_tts=_bool(os.getenv("GUEST_TTS"), True),
@@ -863,7 +991,7 @@ index 0000000..1ae72c9
 +    except Exception:  # noqa: BLE001
 +        pass
 diff --git a/service/app/engines/__init__.py b/service/app/engines/__init__.py
-index d099848..24c8feb 100644
+index d099848..1f77d4f 100644
 --- a/service/app/engines/__init__.py
 +++ b/service/app/engines/__init__.py
 @@ -15,6 +15,7 @@
@@ -874,7 +1002,7 @@ index d099848..24c8feb 100644
  import shutil
  from dataclasses import dataclass
  from pathlib import Path
-@@ -22,6 +23,7 @@ from typing import Awaitable, Callable
+@@ -22,13 +23,14 @@ from typing import Awaitable, Callable
  
  from ..config import CFG
  from .edge import (
@@ -882,6 +1010,14 @@ index d099848..24c8feb 100644
      resolve_tune,
      resolve_voice,
      synthesize_edge,
+     synthesize_edge_timed,
+ )
+ from .gtts_engine import synthesize_gtts
+-from .piper import piper_available, synthesize_piper
++from .piper import PIPER_MODELS, model_path, piper_available, synthesize_piper
+ 
+ 
+ @dataclass
 @@ -55,10 +57,24 @@ def _engines() -> list[Engine]:
      ]
  
@@ -908,7 +1044,37 @@ index d099848..24c8feb 100644
      return await fn(text, voice, lang, out)
  
  
-@@ -106,7 +122,7 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
+@@ -69,6 +85,19 @@ async def synthesize(text: str, voice_id: str, lang: str, workdir: Path) -> Synt
+         raise AllEnginesFailed("متن خالی است")
+ 
+     workdir.mkdir(parents=True, exist_ok=True)
++    # صدای آفلاین Piper (مثلاً امیر): مستقیم با مدل خودش؛ اگر نشد، فرید (edge)
++    key = (voice_id or "").strip().lower()
++    if key in PIPER_MODELS:
++        model = model_path(key)
++        if model and piper_available():
++            try:
++                path = await synthesize_piper(text, key, lang, workdir / "tts_piper_voice.wav", model=str(model))
++                if path.exists() and path.stat().st_size >= 512:
++                    return Synthesis(path=path, engine="piper", voice=key)
++            except Exception as exc:  # noqa: BLE001
++                print(f"[tts] Piper ({key}) شکست خورد؛ به فرید برمی‌گردد: {exc}")
++        voice_id = "fa-farid"
++
+     voice = resolve_voice(voice_id, lang)
+     tune = resolve_tune(voice_id)
+     errors: list[str] = []
+@@ -100,13 +129,17 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
+     if not text:
+         raise AllEnginesFailed("متن خالی است")
+ 
++    if (voice_id or "").strip().lower() in PIPER_MODELS:
++        # Piper زمان‌بندی کلمه‌ها ندارد؛ مسیر عادی (با پشتیبان) استفاده می‌شود
++        return await synthesize(text, voice_id, lang, workdir)
++
+     workdir.mkdir(parents=True, exist_ok=True)
+     voice = resolve_voice(voice_id, lang)
+     tune = resolve_tune(voice_id)
  
      out = workdir / "tts_timed.mp3"
      try:
@@ -917,6 +1083,63 @@ index d099848..24c8feb 100644
          if path.exists() and path.stat().st_size >= 512:
              return Synthesis(path=path, engine="edge", voice=voice, words=words or None)
          out.unlink(missing_ok=True)
+diff --git a/service/app/engines/edge.py b/service/app/engines/edge.py
+index dc3cec6..42f7b33 100644
+--- a/service/app/engines/edge.py
++++ b/service/app/engines/edge.py
+@@ -11,6 +11,7 @@ from ..config import CFG
+ # نگاشت صداهای موجود در UI به صداهای واقعی edge-tts
+ VOICE_MAP: dict[str, str] = {
+     "auto": "",  # بر اساس زبان انتخاب می‌شود
++    "fa-amir": "piper",  # Piper آفلاین — در engines.synthesize جدا مدیریت می‌شود
+     # فارسی (پیش‌فرض: فرید — انتخاب شما از بین نمونه‌ها)
+     "fa-auto": "fa-IR-FaridNeural",
+     "fa-dilara": "fa-IR-DilaraNeural",
+diff --git a/service/app/engines/piper.py b/service/app/engines/piper.py
+index 152cc35..9e15c79 100644
+--- a/service/app/engines/piper.py
++++ b/service/app/engines/piper.py
+@@ -17,21 +17,37 @@ from pathlib import Path
+ from ..config import CFG
+ 
+ 
++# صداهای آفلاینی که به‌صورت انتخابی در ربات هستند: شناسه → نام فایل مدل (بدون پسوند)
++PIPER_MODELS: dict[str, str] = {
++    "fa-amir": "fa_IR-amir-medium",
++}
++
++
++def model_path(voice_id: str) -> Path | None:
++    """مسیر فایل مدل یک صدای Piper، یا None اگر پیکربندی یا فایل نباشد."""
++    name = PIPER_MODELS.get((voice_id or "").strip().lower())
++    if not name or not CFG.piper_model_dir:
++        return None
++    path = Path(CFG.piper_model_dir) / f"{name}.onnx"
++    return path if path.exists() else None
++
++
+ def piper_available() -> bool:
+     if not CFG.piper_bin:
+         return False
+     return shutil.which(CFG.piper_bin) is not None or Path(CFG.piper_bin).exists()
+ 
+ 
+-async def synthesize_piper(text: str, voice: str, lang: str, out: Path) -> Path:
+-    if not piper_available() or not CFG.piper_voice:
++async def synthesize_piper(text: str, voice: str, lang: str, out: Path, model: str | None = None) -> Path:
++    model = model or CFG.piper_voice
++    if not piper_available() or not model:
+         raise RuntimeError("Piper پیکربندی نشده است")
+ 
+     wav_path = out.with_suffix(".wav")
+     proc = await asyncio.create_subprocess_exec(
+         CFG.piper_bin,
+         "--model",
+-        CFG.piper_voice,
++        model,
+         "--output_file",
+         str(wav_path),
+         stdin=asyncio.subprocess.PIPE,
 diff --git a/service/app/handlers.py b/service/app/handlers.py
 index eea04c3..9d7ee20 100644
 --- a/service/app/handlers.py
@@ -1537,10 +1760,18 @@ index d53c058..5d9fcc6 100644
 +        raise MediaError(f"ترکیب صداها شکست خورد: {err[-300:]}")
 +    return out
 diff --git a/service/app/settings_ui.py b/service/app/settings_ui.py
-index 214e98e..eadeb0c 100644
+index 214e98e..570b4cc 100644
 --- a/service/app/settings_ui.py
 +++ b/service/app/settings_ui.py
-@@ -71,6 +71,10 @@ def kb_main(s: dict[str, Any]) -> dict[str, Any]:
+@@ -22,6 +22,7 @@ VOICE_OPTIONS: list[tuple[str, str]] = [
+     ("fa-farid", "فارسی — فرید (مذکر)"),
+     ("fa-farid-slow", "فارسی — فرید (شمرده)"),
+     ("fa-farid-deep", "فارسی — فرید (بم و رسمی)"),
++    ("fa-amir", "فارسی — امیر (آفلاین، Piper)"),
+     ("en-aria", "English — Aria"),
+     ("en-guy", "English — Guy"),
+ ]
+@@ -71,6 +72,10 @@ def kb_main(s: dict[str, Any]) -> dict[str, Any]:
              _btn(f"🔁 ادیت پست: {'✅' if s.get('edit_updates') else '❌'}", "cfg:toggle:edit_updates"),
              _btn(f"🚦 {'✅ فعال' if s.get('enabled') else '❌ غیرفعال'}", "cfg:toggle:enabled"),
          ],
@@ -2050,10 +2281,10 @@ index 0000000..f0b093b
 +        parts.append(f"{i}\n{_ts(start)} --> {_ts(end)}\n{text}\n")
 +    return "\n".join(parts)
 diff --git a/service/app/textprep.py b/service/app/textprep.py
-index 07c877a..d36c4e1 100644
+index 07c877a..135b3dc 100644
 --- a/service/app/textprep.py
 +++ b/service/app/textprep.py
-@@ -196,3 +196,97 @@ def post_link(chat: dict, message_id: int | None) -> str | None:
+@@ -196,3 +196,98 @@ def post_link(chat: dict, message_id: int | None) -> str | None:
      if str(chat.get("type", "")).startswith("channel") and cid:
          return f"https://t.me/c/{cid}/{message_id}"
      return None
@@ -2074,6 +2305,7 @@ index 07c877a..d36c4e1 100644
 +_MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
 +_VOICE_TAGS = {
 +    "فرید": "fa-farid",
++    "امیر": "fa-amir",
 +    "فریدشمرده": "fa-farid-slow",
 +    "فریدبم": "fa-farid-deep",
 +    "دیلرا": "fa-dilara",

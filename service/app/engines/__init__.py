@@ -30,7 +30,7 @@ from .edge import (
     synthesize_edge_timed,
 )
 from .gtts_engine import synthesize_gtts
-from .piper import piper_available, synthesize_piper
+from .piper import PIPER_MODELS, model_path, piper_available, synthesize_piper
 
 
 @dataclass
@@ -85,6 +85,19 @@ async def synthesize(text: str, voice_id: str, lang: str, workdir: Path) -> Synt
         raise AllEnginesFailed("متن خالی است")
 
     workdir.mkdir(parents=True, exist_ok=True)
+    # صدای آفلاین Piper (مثلاً امیر): مستقیم با مدل خودش؛ اگر نشد، فرید (edge)
+    key = (voice_id or "").strip().lower()
+    if key in PIPER_MODELS:
+        model = model_path(key)
+        if model and piper_available():
+            try:
+                path = await synthesize_piper(text, key, lang, workdir / "tts_piper_voice.wav", model=str(model))
+                if path.exists() and path.stat().st_size >= 512:
+                    return Synthesis(path=path, engine="piper", voice=key)
+            except Exception as exc:  # noqa: BLE001
+                print(f"[tts] Piper ({key}) شکست خورد؛ به فرید برمی‌گردد: {exc}")
+        voice_id = "fa-farid"
+
     voice = resolve_voice(voice_id, lang)
     tune = resolve_tune(voice_id)
     errors: list[str] = []
@@ -115,6 +128,10 @@ async def synthesize_timed(text: str, voice_id: str, lang: str, workdir: Path) -
     text = (text or "").strip()
     if not text:
         raise AllEnginesFailed("متن خالی است")
+
+    if (voice_id or "").strip().lower() in PIPER_MODELS:
+        # Piper زمان‌بندی کلمه‌ها ندارد؛ مسیر عادی (با پشتیبان) استفاده می‌شود
+        return await synthesize(text, voice_id, lang, workdir)
 
     workdir.mkdir(parents=True, exist_ok=True)
     voice = resolve_voice(voice_id, lang)

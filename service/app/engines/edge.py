@@ -11,6 +11,7 @@ from ..config import CFG
 # نگاشت صداهای موجود در UI به صداهای واقعی edge-tts
 VOICE_MAP: dict[str, str] = {
     "auto": "",  # بر اساس زبان انتخاب می‌شود
+    "fa-amir": "piper",  # Piper آفلاین — در engines.synthesize جدا مدیریت می‌شود
     # فارسی (پیش‌فرض: فرید — انتخاب شما از بین نمونه‌ها)
     "fa-auto": "fa-IR-FaridNeural",
     "fa-dilara": "fa-IR-DilaraNeural",

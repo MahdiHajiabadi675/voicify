@@ -213,6 +213,7 @@ _EXPORT_TAGS = {"متن", "زیرنویس", "subtitle"}
 _MODE_TAGS = {"ویدیو": "video", "video": "video", "صدا": "voice", "هردو": "both", "both": "both"}
 _VOICE_TAGS = {
     "فرید": "fa-farid",
+    "امیر": "fa-amir",
     "فریدشمرده": "fa-farid-slow",
     "فریدبم": "fa-farid-deep",
     "دیلرا": "fa-dilara",

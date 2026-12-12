@@ -53,6 +53,8 @@ class Config:
     gtts_enabled: bool = True
     piper_bin: str = ""
     piper_voice: str = ""
+    # پوشه‌ی مدل‌های Piper؛ هر صدا فایل «<نام>.onnx» را از اینجا می‌خواند
+    piper_model_dir: str = ""
 
     # ── لحن گفتار edge-tts ──
     # EDGE_RATE: مثل "-6%"  (خالی = تنظیم پیش‌فرض هر صدا)
@@ -124,6 +126,7 @@ _config = Config(
     gtts_enabled=_bool(os.getenv("GTTS_ENABLED"), True),
     piper_bin=os.getenv("PIPER_BIN", "").strip(),
     piper_voice=os.getenv("PIPER_VOICE", "").strip(),
+    piper_model_dir=os.getenv("PIPER_MODEL_DIR", "").strip(),
     edge_rate=os.getenv("EDGE_RATE", "").strip(),
     edge_pitch=os.getenv("EDGE_PITCH", "+0Hz").strip() or "+0Hz",
     video_fps=int(os.getenv("VIDEO_FPS", "30")),

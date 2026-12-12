@@ -22,6 +22,7 @@ VOICE_OPTIONS: list[tuple[str, str]] = [
     ("fa-farid", "فارسی — فرید (مذکر)"),
     ("fa-farid-slow", "فارسی — فرید (شمرده)"),
     ("fa-farid-deep", "فارسی — فرید (بم و رسمی)"),
+    ("fa-amir", "فارسی — امیر (آفلاین، Piper)"),
     ("en-aria", "English — Aria"),
     ("en-guy", "English — Guy"),
 ]
