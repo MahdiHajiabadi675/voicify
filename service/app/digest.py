@@ -26,6 +26,7 @@ from .config import CFG
 
 EVERY_MIN = int(os.getenv("DIGEST_EVERY_MIN", "120") or 120)
 DECIDE_MIN = 30       # مهلت پاسخ مالک
+SCHEDULE_HOURS = (1, 3, 6, 24)  # گزینه‌های زمان‌بندی انتشار
 PENDING_MIN = 180     # حداکثر نگه‌داری متن پست
 MAX_ITEMS = 10        # پست‌ها در هر خلاصه
 
@@ -58,7 +59,13 @@ def _render(did: int, items: list[dict[str, Any]], sel: set[int], title: str) ->
     if buttons:
         rows.append(buttons)
     rows.append([
-        {"text": "✔️ تبدیل انتخاب‌ها", "callback_data": f"dg:{did}:ok"},
+        {"text": "✔️ تبدیل همین حالا", "callback_data": f"dg:{did}:ok"},
+    ])
+    rows.append([
+        {"text": f"⏰ {h} ساعت دیگر" if h < 24 else "⏰ ۲۴ ساعت دیگر", "callback_data": f"dg:{did}:s:{h}"}
+        for h in SCHEDULE_HOURS
+    ])
+    rows.append([
     ])
     rows.append([
         {"text": "همه", "callback_data": f"dg:{did}:all"},
@@ -112,6 +119,19 @@ async def tick() -> None:
         created = _parse(d.get("created_at"))
         if created and now - created >= timedelta(minutes=DECIDE_MIN):
             await _expire(d)
+
+    # ارسال پست‌های زمان‌بندی‌شده که موعدشان رسیده
+    for p in await store.queue_due(now.strftime("%Y-%m-%d %H:%M:%S")):
+        try:
+            opts = p.get("opts") or {}
+            chat_id = int(p["chat_id"])
+            body = await handlers.alt_text_for(str(p.get("text") or ""), opts.get("photo_file_id"))
+            settings = await store.get_settings(chat_id, None)
+            await handlers.send_post_audio(chat_id, int(p["message_id"]), body, settings, opts)
+            await store.queue_set(int(p["id"]), "done")
+        except Exception as exc:  # noqa: BLE001
+            print(f"[schedule] ارسال پست زمان‌بندی‌شده {p.get('id')} شکست خورد: {exc}")
+            await store.queue_set(int(p["id"]), "dropped")
 
     open_chats = {int(d["chat_id"]) for d in await store.digest_list("open")}
     for chat_id in await store.queue_chats("waiting"):
@@ -170,6 +190,14 @@ async def on_callback(payload: dict[str, Any]) -> None:
         await tg.answer_callback(cb_id, "در حال ساخت صداها…")
         await _finish(d, ids, sel)
         return
+    if act == "s":
+        hours = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+        if hours not in SCHEDULE_HOURS:
+            await tg.answer_callback(cb_id)
+            return
+        await tg.answer_callback(cb_id, "زمان‌بندی شد.")
+        await _finish(d, ids, sel, delay_hours=hours)
+        return
     await tg.answer_callback(cb_id)
 
 
@@ -192,11 +220,12 @@ async def _refresh(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
         print(f"[digest] به‌روزرسانی پیام خلاصه شکست خورد: {exc}")
 
 
-async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
+async def _finish(d: dict[str, Any], ids: list[int], sel: set[int], delay_hours: int = 0) -> None:
     did = int(d["id"])
     chat_id = int(d["chat_id"])
     await store.digest_update(did, status="done", selected=sorted(sel))
     settings = await store.get_settings(chat_id, None)
+    run_at = (datetime.now(timezone.utc) + timedelta(hours=delay_hours)).strftime("%Y-%m-%d %H:%M:%S")
     done = 0
     for pid in ids:
         p = await store.queue_get(pid)
@@ -204,6 +233,11 @@ async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
             continue
         if pid not in sel or not p.get("text"):
             await store.queue_set(pid, "dropped")
+            continue
+        if delay_hours:
+            # زمان‌بندی: پست تا ساعت مقرر نگه داشته می‌شود و tick() آن را می‌فرستد
+            await store.queue_schedule(pid, run_at)
+            done += 1
             continue
         try:
             opts = p.get("opts") or {}
@@ -214,12 +248,17 @@ async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
         except Exception as exc:  # noqa: BLE001 — یک شکست نباید بقیه‌ی انتخاب‌ها را بخواباند
             print(f"[digest] تبدیل پست {pid} شکست خورد: {exc}")
             await store.queue_set(pid, "dropped")
+    summary = (
+        f"⏰ {done} پست برای {delay_hours} ساعت دیگر زمان‌بندی شد."
+        if delay_hours
+        else f"✅ {done} پست از {len(sel)} پست انتخاب‌شده، صوتی شد."
+    )
     try:
         await handlers._tg().call(
             "editMessageText",
             chat_id=int(d["owner_id"]),
             message_id=int(d["message_id"]),
-            text=f"✅ {done} پست از {len(sel)} پست انتخاب‌شده، صوتی شد.",
+            text=summary,
         )
     except Exception:  # noqa: BLE001
         pass

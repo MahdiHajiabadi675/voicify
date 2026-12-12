@@ -655,6 +655,35 @@ async def queue_set(pid: int, status: str) -> None:
         conn.commit()
 
 
+async def queue_schedule(pid: int, run_at: str) -> None:
+    """پست را برای ساعت run_at (UTC، قالب YYYY-MM-DD HH:MM:SS) نگه می‌دارد."""
+    if PRODUCTION_MODE:
+        await _api("PUT", f"/api/pending/{pid}", {"status": "scheduled", "run_at": run_at})
+        return
+    conn = _db()
+    with _lock:
+        conn.execute(
+            "UPDATE pending_posts SET status = 'scheduled', opts = json_set(opts, '$.run_at', ?) WHERE id = ?",
+            (run_at, pid),
+        )
+        conn.commit()
+
+
+async def queue_due(now: str) -> list[dict[str, Any]]:
+    """پست‌های زمان‌بندی‌شده‌ای که موعدشان رسیده است."""
+    if PRODUCTION_MODE:
+        data = await _api("GET", "/api/pending/due", params={"now": now})
+        return [_row_dict(i) for i in data.get("items", [])]
+    conn = _db()
+    with _lock:
+        rows = conn.execute(
+            "SELECT * FROM pending_posts WHERE status = 'scheduled' "
+            "AND json_extract(opts, '$.run_at') <= ? ORDER BY id",
+            (now,),
+        ).fetchall()
+    return [_row(r) for r in rows]  # type: ignore[misc]
+
+
 async def queue_expire(minutes: int) -> None:
     if PRODUCTION_MODE:
         await _api("POST", "/api/pending/expire", params={"min": minutes})

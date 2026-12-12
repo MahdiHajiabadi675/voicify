@@ -218,6 +218,15 @@ export default {
             .run();
           return json({ ok: true });
         }
+        if (url.pathname === "/api/pending/due" && request.method === "GET") {
+          const now = url.searchParams.get("now") ?? "";
+          const rows = await env.DB.prepare(
+            "SELECT id, chat_id, message_id, text, opts, status FROM pending_posts WHERE status = 'scheduled' AND json_extract(opts, '$.run_at') <= ? ORDER BY id"
+          )
+            .bind(now)
+            .all();
+          return json({ items: rows.results ?? [] });
+        }
         const pm = url.pathname.match(/^\/api\/pending\/(\d+)$/);
         if (pm) {
           const id = Number(pm[1]);
@@ -230,7 +239,13 @@ export default {
             return json({ item: row ?? null });
           }
           if (request.method === "PUT") {
-            const b = (await request.json()) as { status: string };
+            const b = (await request.json()) as { status: string; run_at?: string };
+            if (b.status === "scheduled" && b.run_at) {
+              await env.DB.prepare("UPDATE pending_posts SET status = 'scheduled', opts = json_set(opts, '$.run_at', ?) WHERE id = ?")
+                .bind(b.run_at, id)
+                .run();
+              return json({ ok: true });
+            }
             const final = b.status === "done" || b.status === "dropped";
             await env.DB.prepare(
               `UPDATE pending_posts SET status = ?${final ? ", text = NULL" : ""} WHERE id = ?`

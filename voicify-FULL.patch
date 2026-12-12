@@ -422,6 +422,122 @@ index 0000000..5257cce
 +    print(f"❌ {len(FAILS)} تست ناموفق")
 +    sys.exit(1)
 +print("✅ همه‌ی تست‌ها گذشتند")
+diff --git a/scripts/test_schedule.py b/scripts/test_schedule.py
+new file mode 100644
+index 0000000..a03fe53
+--- /dev/null
++++ b/scripts/test_schedule.py
+@@ -0,0 +1,110 @@
++"""تست زمان‌بندی انتشار در حالت «خلاصه‌ی پرسش» (حالت محلی، بدون شبکه).
++
++اجرا از ریشه‌ی ریپو:  python scripts/test_schedule.py
++"""
++from __future__ import annotations
++
++import asyncio
++import os
++import sqlite3
++import sys
++import tempfile
++from datetime import datetime, timedelta, timezone
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++DATA = tempfile.mkdtemp(prefix="voicify-sched-")
++os.environ["DATA_DIR"] = DATA
++sys.path.insert(0, str(ROOT / "service"))
++
++from app import digest, handlers, store  # noqa: E402
++
++FAILS: list[str] = []
++CHAT, OWNER = -1002, 88
++
++
++def check(name: str, cond: bool, detail: object = "") -> None:
++    print(("  ✅ " if cond else "  ❌ ") + name + ("" if cond else f" → {detail}"))
++    if not cond:
++        FAILS.append(name)
++
++
++class FakeTG:
++    def __init__(self) -> None:
++        self.sent: list[tuple[int, str]] = []
++        self.calls: list[tuple[str, dict]] = []
++
++    async def send_message(self, chat_id, text, reply_markup=None, **kw):
++        self.sent.append((chat_id, text))
++        return {"message_id": 700 + len(self.sent)}
++
++    async def call(self, method, **kw):
++        self.calls.append((method, kw))
++        return {}
++
++    async def answer_callback(self, cb_id, text=None, alert=False):
++        return None
++
++    async def delete_message(self, chat_id, message_id):
++        return True
++
++
++tg = FakeTG()
++handlers.TG = tg
++handlers._tg = lambda: tg
++produced: list[int] = []
++
++
++async def fake_send_post_audio(chat_id, reply_to, text, settings, opts):
++    produced.append(int(reply_to))
++
++
++handlers.send_post_audio = fake_send_post_audio
++
++
++def set_owner_and_mode() -> None:
++    store._db()
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    conn.execute(
++        "INSERT OR REPLACE INTO channels (chat_id, title, added_by, convert_mode) VALUES (?, 'کانال', ?, 'digest')",
++        (CHAT, OWNER),
++    )
++    conn.commit()
++    conn.close()
++
++
++async def main() -> None:
++    set_owner_and_mode()
++    for i in range(2):
++        await digest.enqueue(CHAT, 300 + i, f"پست زمان‌بندی {i}", {})
++    await digest.tick()
++    dig = (await store.digest_list("open"))[0]
++    did = dig["id"]
++
++    print("انتخاب و زمان‌بندی:")
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{did}:t:0"})
++    await digest.on_callback({"callback_id": "c", "from": {"id": OWNER}, "data": f"dg:{did}:s:3"})
++    check("پست انتخاب‌شده برای زمان‌بندی ثبت شد", (await store.queue_list(CHAT, "scheduled"))[0]["message_id"] == 300)
++    check("پست انتخاب‌نشده رها شد", not [p for p in await store.queue_list(CHAT, "waiting")])
++    check("هنوز چیزی تبدیل نشده", produced == [], produced)
++    due_now = await store.queue_due(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
++    check("قبل از ساعت مقرر، پستی سررسیده نیست", due_now == [], due_now)
++
++    print("ارسال در موعد:")
++    conn = sqlite3.connect(Path(DATA) / "voicify.db")
++    past = (datetime.now(timezone.utc) - timedelta(minutes=5)).strftime("%Y-%m-%d %H:%M:%S")
++    conn.execute("UPDATE pending_posts SET opts = json_set(opts, '$.run_at', ?) WHERE status = 'scheduled'", (past,))
++    conn.commit()
++    conn.close()
++    await digest.tick()
++    check("پست در موعد ریپلای‌شده فرستاده شد", produced == [300], produced)
++    check("وضعیت پست به done رسید", (await store.queue_list(CHAT, "scheduled")) == [])
++
++    print()
++    if FAILS:
++        print(f"❌ {len(FAILS)} تست ناموفق")
++        sys.exit(1)
++    print("✅ همه‌ی تست‌ها گذشتند")
++
++
++asyncio.run(main())
 diff --git a/service/app/config.py b/service/app/config.py
 index 220644a..dbadecf 100644
 --- a/service/app/config.py
@@ -448,10 +564,10 @@ index 220644a..dbadecf 100644
  
 diff --git a/service/app/digest.py b/service/app/digest.py
 new file mode 100644
-index 0000000..1c03a4e
+index 0000000..1ae72c9
 --- /dev/null
 +++ b/service/app/digest.py
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,264 @@
 +"""حالت «خلاصه‌ی پرسش» (convert_mode = digest).
 +
 +پست‌های جدیدِ کانال جمع می‌شوند. هر چند ساعت (DIGEST_EVERY_MIN، پیش‌فرض ۱۲۰)
@@ -480,6 +596,7 @@ index 0000000..1c03a4e
 +
 +EVERY_MIN = int(os.getenv("DIGEST_EVERY_MIN", "120") or 120)
 +DECIDE_MIN = 30       # مهلت پاسخ مالک
++SCHEDULE_HOURS = (1, 3, 6, 24)  # گزینه‌های زمان‌بندی انتشار
 +PENDING_MIN = 180     # حداکثر نگه‌داری متن پست
 +MAX_ITEMS = 10        # پست‌ها در هر خلاصه
 +
@@ -512,7 +629,13 @@ index 0000000..1c03a4e
 +    if buttons:
 +        rows.append(buttons)
 +    rows.append([
-+        {"text": "✔️ تبدیل انتخاب‌ها", "callback_data": f"dg:{did}:ok"},
++        {"text": "✔️ تبدیل همین حالا", "callback_data": f"dg:{did}:ok"},
++    ])
++    rows.append([
++        {"text": f"⏰ {h} ساعت دیگر" if h < 24 else "⏰ ۲۴ ساعت دیگر", "callback_data": f"dg:{did}:s:{h}"}
++        for h in SCHEDULE_HOURS
++    ])
++    rows.append([
 +    ])
 +    rows.append([
 +        {"text": "همه", "callback_data": f"dg:{did}:all"},
@@ -566,6 +689,19 @@ index 0000000..1c03a4e
 +        created = _parse(d.get("created_at"))
 +        if created and now - created >= timedelta(minutes=DECIDE_MIN):
 +            await _expire(d)
++
++    # ارسال پست‌های زمان‌بندی‌شده که موعدشان رسیده
++    for p in await store.queue_due(now.strftime("%Y-%m-%d %H:%M:%S")):
++        try:
++            opts = p.get("opts") or {}
++            chat_id = int(p["chat_id"])
++            body = await handlers.alt_text_for(str(p.get("text") or ""), opts.get("photo_file_id"))
++            settings = await store.get_settings(chat_id, None)
++            await handlers.send_post_audio(chat_id, int(p["message_id"]), body, settings, opts)
++            await store.queue_set(int(p["id"]), "done")
++        except Exception as exc:  # noqa: BLE001
++            print(f"[schedule] ارسال پست زمان‌بندی‌شده {p.get('id')} شکست خورد: {exc}")
++            await store.queue_set(int(p["id"]), "dropped")
 +
 +    open_chats = {int(d["chat_id"]) for d in await store.digest_list("open")}
 +    for chat_id in await store.queue_chats("waiting"):
@@ -624,6 +760,14 @@ index 0000000..1c03a4e
 +        await tg.answer_callback(cb_id, "در حال ساخت صداها…")
 +        await _finish(d, ids, sel)
 +        return
++    if act == "s":
++        hours = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
++        if hours not in SCHEDULE_HOURS:
++            await tg.answer_callback(cb_id)
++            return
++        await tg.answer_callback(cb_id, "زمان‌بندی شد.")
++        await _finish(d, ids, sel, delay_hours=hours)
++        return
 +    await tg.answer_callback(cb_id)
 +
 +
@@ -646,11 +790,12 @@ index 0000000..1c03a4e
 +        print(f"[digest] به‌روزرسانی پیام خلاصه شکست خورد: {exc}")
 +
 +
-+async def _finish(d: dict[str, Any], ids: list[int], sel: set[int]) -> None:
++async def _finish(d: dict[str, Any], ids: list[int], sel: set[int], delay_hours: int = 0) -> None:
 +    did = int(d["id"])
 +    chat_id = int(d["chat_id"])
 +    await store.digest_update(did, status="done", selected=sorted(sel))
 +    settings = await store.get_settings(chat_id, None)
++    run_at = (datetime.now(timezone.utc) + timedelta(hours=delay_hours)).strftime("%Y-%m-%d %H:%M:%S")
 +    done = 0
 +    for pid in ids:
 +        p = await store.queue_get(pid)
@@ -658,6 +803,11 @@ index 0000000..1c03a4e
 +            continue
 +        if pid not in sel or not p.get("text"):
 +            await store.queue_set(pid, "dropped")
++            continue
++        if delay_hours:
++            # زمان‌بندی: پست تا ساعت مقرر نگه داشته می‌شود و tick() آن را می‌فرستد
++            await store.queue_schedule(pid, run_at)
++            done += 1
 +            continue
 +        try:
 +            opts = p.get("opts") or {}
@@ -668,12 +818,17 @@ index 0000000..1c03a4e
 +        except Exception as exc:  # noqa: BLE001 — یک شکست نباید بقیه‌ی انتخاب‌ها را بخواباند
 +            print(f"[digest] تبدیل پست {pid} شکست خورد: {exc}")
 +            await store.queue_set(pid, "dropped")
++    summary = (
++        f"⏰ {done} پست برای {delay_hours} ساعت دیگر زمان‌بندی شد."
++        if delay_hours
++        else f"✅ {done} پست از {len(sel)} پست انتخاب‌شده، صوتی شد."
++    )
 +    try:
 +        await handlers._tg().call(
 +            "editMessageText",
 +            chat_id=int(d["owner_id"]),
 +            message_id=int(d["message_id"]),
-+            text=f"✅ {done} پست از {len(sel)} پست انتخاب‌شده، صوتی شد.",
++            text=summary,
 +        )
 +    except Exception:  # noqa: BLE001
 +        pass
@@ -1367,7 +1522,7 @@ index 214e98e..eadeb0c 100644
      ]
      return {"inline_keyboard": rows}
 diff --git a/service/app/store.py b/service/app/store.py
-index 058e14c..a345b69 100644
+index 058e14c..fed61f7 100644
 --- a/service/app/store.py
 +++ b/service/app/store.py
 @@ -34,6 +34,7 @@ DEFAULTS: dict[str, Any] = {
@@ -1607,7 +1762,7 @@ index 058e14c..a345b69 100644
  def quota_ok(chat_id: int, limit: int) -> bool:
      """سقف روزانه تبدیل هر کانال. limit=0 یعنی نامحدود."""
      if not limit or limit <= 0:
-@@ -368,3 +566,179 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
+@@ -368,3 +566,208 @@ async def fetch_stats(chat_id: int, days: int = 14) -> dict[str, Any]:
  async def close() -> None:
      if _http is not None:
          await _http.aclose()
@@ -1698,6 +1853,35 @@ index 058e14c..a345b69 100644
 +        else:
 +            conn.execute("UPDATE pending_posts SET status = ? WHERE id = ?", (status, pid))
 +        conn.commit()
++
++
++async def queue_schedule(pid: int, run_at: str) -> None:
++    """پست را برای ساعت run_at (UTC، قالب YYYY-MM-DD HH:MM:SS) نگه می‌دارد."""
++    if PRODUCTION_MODE:
++        await _api("PUT", f"/api/pending/{pid}", {"status": "scheduled", "run_at": run_at})
++        return
++    conn = _db()
++    with _lock:
++        conn.execute(
++            "UPDATE pending_posts SET status = 'scheduled', opts = json_set(opts, '$.run_at', ?) WHERE id = ?",
++            (run_at, pid),
++        )
++        conn.commit()
++
++
++async def queue_due(now: str) -> list[dict[str, Any]]:
++    """پست‌های زمان‌بندی‌شده‌ای که موعدشان رسیده است."""
++    if PRODUCTION_MODE:
++        data = await _api("GET", "/api/pending/due", params={"now": now})
++        return [_row_dict(i) for i in data.get("items", [])]
++    conn = _db()
++    with _lock:
++        rows = conn.execute(
++            "SELECT * FROM pending_posts WHERE status = 'scheduled' "
++            "AND json_extract(opts, '$.run_at') <= ? ORDER BY id",
++            (now,),
++        ).fetchall()
++    return [_row(r) for r in rows]  # type: ignore[misc]
 +
 +
 +async def queue_expire(minutes: int) -> None:
@@ -2085,7 +2269,7 @@ index 3f12b79..55656d1 100644
    document?: unknown;
  }
 diff --git a/worker/src/index.ts b/worker/src/index.ts
-index a6736af..214350d 100644
+index a6736af..e750177 100644
 --- a/worker/src/index.ts
 +++ b/worker/src/index.ts
 @@ -1,3 +1,4 @@
@@ -2138,7 +2322,7 @@ index a6736af..214350d 100644
        // ── وب‌هوک تلگرام ──
        if (request.method === "POST" && url.pathname === "/telegram/webhook") {
          return await onWebhook(request, env);
-@@ -167,6 +192,186 @@ export default {
+@@ -167,6 +192,201 @@ export default {
            return json({ ok: true });
          }
  
@@ -2168,6 +2352,15 @@ index a6736af..214350d 100644
 +            .run();
 +          return json({ ok: true });
 +        }
++        if (url.pathname === "/api/pending/due" && request.method === "GET") {
++          const now = url.searchParams.get("now") ?? "";
++          const rows = await env.DB.prepare(
++            "SELECT id, chat_id, message_id, text, opts, status FROM pending_posts WHERE status = 'scheduled' AND json_extract(opts, '$.run_at') <= ? ORDER BY id"
++          )
++            .bind(now)
++            .all();
++          return json({ items: rows.results ?? [] });
++        }
 +        const pm = url.pathname.match(/^\/api\/pending\/(\d+)$/);
 +        if (pm) {
 +          const id = Number(pm[1]);
@@ -2180,7 +2373,13 @@ index a6736af..214350d 100644
 +            return json({ item: row ?? null });
 +          }
 +          if (request.method === "PUT") {
-+            const b = (await request.json()) as { status: string };
++            const b = (await request.json()) as { status: string; run_at?: string };
++            if (b.status === "scheduled" && b.run_at) {
++              await env.DB.prepare("UPDATE pending_posts SET status = 'scheduled', opts = json_set(opts, '$.run_at', ?) WHERE id = ?")
++                .bind(b.run_at, id)
++                .run();
++              return json({ ok: true });
++            }
 +            const final = b.status === "done" || b.status === "dropped";
 +            await env.DB.prepare(
 +              `UPDATE pending_posts SET status = ?${final ? ", text = NULL" : ""} WHERE id = ?`
